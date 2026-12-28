@@ -175,6 +175,7 @@ struct PlayerView: View {
     // Multi-stream / Next episode state
     @State private var currentStream: StreamResult
     @State private var currentContext: PlayerContext?
+    @State private var showComments = false
     @State private var availableStreams: [StreamResult]
     @State private var isLoadingNextEpisode = false
     @State private var isRefetchingStream = false
@@ -387,6 +388,17 @@ struct PlayerView: View {
             } else {
                 loadingViewPlaceholder
             }
+
+            #if os(iOS)
+            if let engine, let context = currentContext, !castManager.isConnected, !mpvOnExternalDisplay {
+                let episode = NCOEpisode(context)
+                NCOOverlay(episode: episode, engine: engine, filled: isFilled)
+                    .id(episode.key)
+                    .modifier(UprightLift(isOn: liftsPicture))
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
+            #endif
 
             artworkTintReader
 
@@ -807,6 +819,19 @@ struct PlayerView: View {
                 setControlsVisible(true)
                 scheduleHide()
             }
+        }
+        #endif
+        #if os(iOS)
+        .sheet(isPresented: $showComments, onDismiss: { scheduleHide() }) {
+            NavigationStack {
+                NCOSettings(episode: currentContext.map { NCOEpisode($0) })
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完了") { showComments = false }
+                        }
+                    }
+            }
+            .appTint()
         }
         #endif
         .sheet(isPresented: $showSubtitleSettings) {
@@ -1463,7 +1488,8 @@ struct PlayerView: View {
             topPadding: topPad,
             isLandscape: isLandscape,
             isFullScreenDesign: usesFullScreenDesign,
-            onMenuOpen: { overlayActive = true; hideTask?.cancel() }
+            onMenuOpen: { overlayActive = true; hideTask?.cancel() },
+            onComments: castManager.isConnected ? nil : { hideTask?.cancel(); showComments = true }
         )
         .macPlayerControls(airPlay: macAirPlayPlayer, isPictureInPicture: macPictureInPicture)
         .buttonStyle(PressStyle(scale: 0.94))

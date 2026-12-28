@@ -1062,6 +1062,8 @@ final class MPVEngine: PlaybackEngine {
         mpv_set_property(mpv, name, MPV_FORMAT_DOUBLE, &value)
     }
 
+    var commentAspect: Double? { getDouble("video-params/aspect") }
+
     private func getDouble(_ name: String) -> Double? {
         guard let mpv = handle else { return nil }
         var value = 0.0

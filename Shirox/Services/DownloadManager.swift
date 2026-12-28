@@ -686,6 +686,9 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         for item in toRemove { purgeArtifacts(item) }
         refreshDownloadKeepAlive()
         items.removeAll { ids.contains($0.id) }
+        #if os(iOS)
+        NCODownloads.removed(toRemove, keeping: items)
+        #endif
         persist()
         reconcileDownloadsDirectory()
         var seen = Set<String>()
@@ -794,6 +797,9 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         purgeArtifacts(item)
         refreshDownloadKeepAlive()
         items.removeAll { $0.id == item.id }
+        #if os(iOS)
+        NCODownloads.removed([item], keeping: items)
+        #endif
         persist()
         // Belt-and-suspenders: if any removeItem above silently failed (e.g. a transient
         // FS error), sweep the directory so the file can't linger in the Files app while the
@@ -1224,6 +1230,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             persist()
 
             #if os(iOS)
+            NCODownloads.completed(item)
             let appState = UIApplication.shared.applicationState
             let inBackground = appState == .background || appState == .inactive
             #else

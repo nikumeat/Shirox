@@ -20,6 +20,7 @@ struct PlayerTopBar: View {
     /// title is in the bottom bar.
     var isFullScreenDesign = false
     var onMenuOpen: () -> Void = {}
+    var onComments: (() -> Void)? = nil
     #if os(macOS)
     /// The native engine's player, which AirPlay can take to another screen. Nil on mpv.
     var airPlayPlayer: AVPlayer?
@@ -74,6 +75,7 @@ struct PlayerTopBar: View {
             .accessibilityLabel("profile.close")
             Spacer()
             HStack(spacing: 4) {
+                if let onComments { NCOButton(open: onComments, size: 36) }
                 #if !targetEnvironment(macCatalyst)
                 CastButton().frame(width: 38, height: 44)
                 #endif
@@ -222,6 +224,9 @@ struct PlayerTopBar: View {
         let iconSize: CGFloat = isPad ? 20 : Self.compact ? 13 : 15
         let frameSize: CGFloat = isPad ? 44 : Self.compact ? 26 : 32
 
+        #if os(iOS)
+        if let onComments { NCOButton(open: onComments, size: frameSize) }
+        #endif
         if let onInfo {
             Button(action: onInfo) {
                 IconView(isInfoShown ? "info.circle.fill" : "info.circle")

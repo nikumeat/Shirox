@@ -334,6 +334,8 @@
 		1279E5752FCA397700C9BA56 /* MediaProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1279E4792FCA397700C9BA56 /* MediaProvider.swift */; };
 		1279E5762FCA397700C9BA56 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1279E4DF2FCA397700C9BA56 /* LibraryView.swift */; };
 		1279E5772FCA397700C9BA56 /* PlayerTopBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1279E4BF2FCA397700C9BA56 /* PlayerTopBar.swift */; };
+		D2ED3B8FE25F9C5B1985974B /* NCOSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0951D2FD07014DC6112BEC4A /* NCOSettings.swift */; };
+		317BE6D432CCEBC8B4788124 /* NCOOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4909464441080FC248905FF /* NCOOverlay.swift */; };
 		9A5F007BD3725A042593CD9C /* NCOStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1748E27F6410E1E6EEBB927C /* NCOStore.swift */; };
 		81933C487C10F1AA8F1AC48A /* NCOTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33B7FF800C4A9C728303BDBA /* NCOTimeline.swift */; };
 		3838DAB8B665CC20C77C4E98 /* NCOClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = E43E799B05AC61939BDB10A4 /* NCOClient.swift */; };
@@ -1420,6 +1422,8 @@
 		1279E4BD2FCA397700C9BA56 /* PlayerSubtitleSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerSubtitleSettingsView.swift; sourceTree = "<group>"; };
 		1279E4BE2FCA397700C9BA56 /* PlayerTimeFormat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerTimeFormat.swift; sourceTree = "<group>"; };
 		1279E4BF2FCA397700C9BA56 /* PlayerTopBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerTopBar.swift; sourceTree = "<group>"; };
+		0951D2FD07014DC6112BEC4A /* NCOSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NCOSettings.swift; sourceTree = "<group>"; };
+		C4909464441080FC248905FF /* NCOOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NCOOverlay.swift; sourceTree = "<group>"; };
 		1748E27F6410E1E6EEBB927C /* NCOStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NCOStore.swift; sourceTree = "<group>"; };
 		33B7FF800C4A9C728303BDBA /* NCOTimeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NCOTimeline.swift; sourceTree = "<group>"; };
 		E43E799B05AC61939BDB10A4 /* NCOClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NCOClient.swift; sourceTree = "<group>"; };
@@ -2223,6 +2227,8 @@
 				1279E4BD2FCA397700C9BA56 /* PlayerSubtitleSettingsView.swift */,
 				1279E4BE2FCA397700C9BA56 /* PlayerTimeFormat.swift */,
 				1279E4BF2FCA397700C9BA56 /* PlayerTopBar.swift */,
+				0951D2FD07014DC6112BEC4A /* NCOSettings.swift */,
+				C4909464441080FC248905FF /* NCOOverlay.swift */,
 				1748E27F6410E1E6EEBB927C /* NCOStore.swift */,
 				33B7FF800C4A9C728303BDBA /* NCOTimeline.swift */,
 				E43E799B05AC61939BDB10A4 /* NCOClient.swift */,
@@ -3877,6 +3883,8 @@
 				1279E5752FCA397700C9BA56 /* MediaProvider.swift in Sources */,
 				1279E5762FCA397700C9BA56 /* LibraryView.swift in Sources */,
 				1279E5772FCA397700C9BA56 /* PlayerTopBar.swift in Sources */,
+				D2ED3B8FE25F9C5B1985974B /* NCOSettings.swift in Sources */,
+				317BE6D432CCEBC8B4788124 /* NCOOverlay.swift in Sources */,
 				9A5F007BD3725A042593CD9C /* NCOStore.swift in Sources */,
 				81933C487C10F1AA8F1AC48A /* NCOTimeline.swift in Sources */,
 				3838DAB8B665CC20C77C4E98 /* NCOClient.swift in Sources */,

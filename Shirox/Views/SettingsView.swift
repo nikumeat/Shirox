@@ -929,6 +929,13 @@ struct PlayerSettingsView: View {
 
     var body: some View {
         SettingsList {
+            #if os(iOS)
+            Section {
+                NavigationLink { NCOSettings() } label: {
+                    Label("ニコニココメント", systemImage: "text.bubble")
+                }
+            }
+            #endif
             if DetailLayoutSetting.isPhone {
                 Section {
                     Toggle("settings.new_player_design", isOn: $fullScreenPlayer)
