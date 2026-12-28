@@ -334,6 +334,9 @@
 		1279E5752FCA397700C9BA56 /* MediaProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1279E4792FCA397700C9BA56 /* MediaProvider.swift */; };
 		1279E5762FCA397700C9BA56 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1279E4DF2FCA397700C9BA56 /* LibraryView.swift */; };
 		1279E5772FCA397700C9BA56 /* PlayerTopBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1279E4BF2FCA397700C9BA56 /* PlayerTopBar.swift */; };
+		9A5F007BD3725A042593CD9C /* NCOStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1748E27F6410E1E6EEBB927C /* NCOStore.swift */; };
+		81933C487C10F1AA8F1AC48A /* NCOTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33B7FF800C4A9C728303BDBA /* NCOTimeline.swift */; };
+		3838DAB8B665CC20C77C4E98 /* NCOClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = E43E799B05AC61939BDB10A4 /* NCOClient.swift */; };
 		1279E5782FCA397700C9BA56 /* ContinueWatchingManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1279E4832FCA397700C9BA56 /* ContinueWatchingManager.swift */; };
 		1279E5792FCA397700C9BA56 /* BatchDownloadModulePickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1279E4A82FCA397700C9BA56 /* BatchDownloadModulePickerView.swift */; };
 		1279E57A2FCA397700C9BA56 /* PlayerSequelPickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1279E4B92FCA397700C9BA56 /* PlayerSequelPickerSheet.swift */; };
@@ -855,6 +858,7 @@
 		85DFED69CC655F32E4928643 /* SimklAnimeIDCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58547332ADF7A5D7D69ACA06 /* SimklAnimeIDCache.swift */; };
 		85FB2BA2CB20EB793A2E73B7 /* ZipReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25652C15040A8634A6FC5963 /* ZipReader.swift */; };
 		864C300F1E47DB2105661644 /* ExtensionRuntime.js in Resources */ = {isa = PBXBuildFile; fileRef = C050BE8CB634CB8373E369EF /* ExtensionRuntime.js */; };
+		09ACA41C960E408F94BEABEF /* NCOLicenses.txt in Resources */ = {isa = PBXBuildFile; fileRef = 0AD3CE89EA73B116393DEBCE /* NCOLicenses.txt */; };
 		8667042BFC45E61FAAE16C26 /* SeanimeProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = D15ED802557D51157D23AF53 /* SeanimeProvider.swift */; };
 		86DC5D5F83635B202F82F8DD /* SubtitleRouting.swift in Sources */ = {isa = PBXBuildFile; fileRef = 881989087D5AEFEADB010420 /* SubtitleRouting.swift */; };
 		8724CE57BC6810F23916A9D6 /* MediaDetailsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 994DF732D9DE948DA9C01ABA /* MediaDetailsSheet.swift */; };
@@ -1416,6 +1420,9 @@
 		1279E4BD2FCA397700C9BA56 /* PlayerSubtitleSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerSubtitleSettingsView.swift; sourceTree = "<group>"; };
 		1279E4BE2FCA397700C9BA56 /* PlayerTimeFormat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerTimeFormat.swift; sourceTree = "<group>"; };
 		1279E4BF2FCA397700C9BA56 /* PlayerTopBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerTopBar.swift; sourceTree = "<group>"; };
+		1748E27F6410E1E6EEBB927C /* NCOStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NCOStore.swift; sourceTree = "<group>"; };
+		33B7FF800C4A9C728303BDBA /* NCOTimeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NCOTimeline.swift; sourceTree = "<group>"; };
+		E43E799B05AC61939BDB10A4 /* NCOClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NCOClient.swift; sourceTree = "<group>"; };
 		1279E4C02FCA397700C9BA56 /* PlayerVolumeSlider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerVolumeSlider.swift; sourceTree = "<group>"; };
 		1279E4C22FCA397700C9BA56 /* ActivityDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityDetailView.swift; sourceTree = "<group>"; };
 		1279E4C32FCA397700C9BA56 /* ComposeStatusView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposeStatusView.swift; sourceTree = "<group>"; };
@@ -1755,6 +1762,7 @@
 		BF82534266F27EB783B12E03 /* DataSaverTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DataSaverTests.swift; sourceTree = "<group>"; };
 		BFAFAF6B81A3D63A485D868E /* DiscoverySource.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DiscoverySource.swift; sourceTree = "<group>"; };
 		C050BE8CB634CB8373E369EF /* ExtensionRuntime.js */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.javascript; path = ExtensionRuntime.js; sourceTree = "<group>"; };
+		0AD3CE89EA73B116393DEBCE /* NCOLicenses.txt */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text; path = NCOLicenses.txt; sourceTree = "<group>"; };
 		C0E6CAD08552A40849DB89CD /* AppProfile.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AppProfile.swift; sourceTree = "<group>"; };
 		C33E435703AA1308538E7D59 /* MALOfficialDiscoveryTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MALOfficialDiscoveryTests.swift; sourceTree = "<group>"; };
 		C372736CDF3DAFB6621F4326 /* JellyfinCore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = JellyfinCore.swift; sourceTree = "<group>"; };
@@ -2215,6 +2223,9 @@
 				1279E4BD2FCA397700C9BA56 /* PlayerSubtitleSettingsView.swift */,
 				1279E4BE2FCA397700C9BA56 /* PlayerTimeFormat.swift */,
 				1279E4BF2FCA397700C9BA56 /* PlayerTopBar.swift */,
+				1748E27F6410E1E6EEBB927C /* NCOStore.swift */,
+				33B7FF800C4A9C728303BDBA /* NCOTimeline.swift */,
+				E43E799B05AC61939BDB10A4 /* NCOClient.swift */,
 				1279E4C02FCA397700C9BA56 /* PlayerVolumeSlider.swift */,
 				3F3726264F1BB3C79BD4B966 /* PlayerMenuButton.swift */,
 				78A498256CCC09BF0F188F4B /* PlayerSubtitleMenu.swift */,
@@ -2379,6 +2390,7 @@
 				2E7F10F162A39F3D89AE3150 /* SeanimeRuntime.js */,
 				FCBEAC7148133CCF2D13E786 /* SeanimeInstall.js */,
 				C050BE8CB634CB8373E369EF /* ExtensionRuntime.js */,
+				0AD3CE89EA73B116393DEBCE /* NCOLicenses.txt */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -2876,6 +2888,7 @@
 				8394FB1A2900AA0612B931C8 /* SeanimeRuntime.js in Resources */,
 				40B24A0864D764C080CF4171 /* SeanimeInstall.js in Resources */,
 				864C300F1E47DB2105661644 /* ExtensionRuntime.js in Resources */,
+				09ACA41C960E408F94BEABEF /* NCOLicenses.txt in Resources */,
 				A72DD4633E5DB0EC71B9EB98 /* Localizable.xcstrings in Resources */,
 				01C046B4AAC9A7DA8AAA3471 /* manga.icon in Resources */,
 			);
@@ -3864,6 +3877,9 @@
 				1279E5752FCA397700C9BA56 /* MediaProvider.swift in Sources */,
 				1279E5762FCA397700C9BA56 /* LibraryView.swift in Sources */,
 				1279E5772FCA397700C9BA56 /* PlayerTopBar.swift in Sources */,
+				9A5F007BD3725A042593CD9C /* NCOStore.swift in Sources */,
+				81933C487C10F1AA8F1AC48A /* NCOTimeline.swift in Sources */,
+				3838DAB8B665CC20C77C4E98 /* NCOClient.swift in Sources */,
 				1279E5782FCA397700C9BA56 /* ContinueWatchingManager.swift in Sources */,
 				1279E5792FCA397700C9BA56 /* BatchDownloadModulePickerView.swift in Sources */,
 				1279E57A2FCA397700C9BA56 /* PlayerSequelPickerSheet.swift in Sources */,
