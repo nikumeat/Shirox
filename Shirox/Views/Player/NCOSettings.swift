@@ -22,7 +22,7 @@ struct NCOButton: View {
         .accessibilityLabel("コメント表示")
         .accessibilityValue(enabled ? "オン" : "オフ")
         .accessibilityHint("長押しで検索と設定")
-        .accessibilityAction(named: "検索・同期・設定", open)
+        .accessibilityAction(named: Text("検索・同期・設定")) { open() }
     }
 }
 
@@ -60,14 +60,16 @@ struct NCOSettings: View {
                 Stepper("同時表示 \(limit) 件", value: $limit, in: 1...80)
             }
             Section("非表示にする項目（1行に1件）") {
-                TextField("NGワード", text: $words, axis: .vertical).lineLimit(1...6)
-                TextField("NGユーザーID", text: $users, axis: .vertical)
-                    .lineLimit(1...6).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Text("NGワード").font(.caption)
+                TextEditor(text: $words).frame(minHeight: 60)
+                Text("NGユーザーID").font(.caption)
+                TextEditor(text: $users).frame(minHeight: 60)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
             }
             Section("オフライン") {
                 NavigationLink("保存済み動画のコメント管理") { NCODownloadList() }
                 Toggle("動画削除時にコメントも削除", isOn: $linkDelete).switchTint()
-                LabeledContent("全コメントの使用容量", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                LabeledContent("全コメントの使用容量") { Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) }
             }
             Section {
                 NavigationLink("ライセンス") {
@@ -90,7 +92,7 @@ struct NCOSettings: View {
 
     private func slider(_ title: String, _ binding: Binding<Double>, _ range: ClosedRange<Double>) -> some View {
         VStack {
-            LabeledContent(title, value: binding.wrappedValue.formatted(.percent.precision(.fractionLength(0))))
+            LabeledContent(title) { Text(binding.wrappedValue.formatted(.percent.precision(.fractionLength(0)))) }
             Slider(value: binding, in: range, step: 0.05)
         }
     }
@@ -157,7 +159,7 @@ private struct NCOEpisodeControls: View {
                     ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
             } else { saved = "" }
         }
-        .onChange(of: source) { _, _ in results = []; message = "" }
+        .onChangeOf(source) { results = []; message = "" }
         .confirmationDialog("保存したコメントを削除しますか？", isPresented: $confirmDelete) {
             Button("削除", role: .destructive) {
                 Task {
@@ -229,7 +231,7 @@ private struct NCOEpisodeControls: View {
 
     private func adjustment(_ title: String, _ value: Binding<Int>) -> some View {
         Stepper(value: value, in: -36000...36000) {
-            LabeledContent(title, value: String(format: "%+.1f 秒", Double(value.wrappedValue) / 10))
+            LabeledContent(title) { Text(String(format: "%+.1f 秒", Double(value.wrappedValue) / 10)) }
         }
     }
 
