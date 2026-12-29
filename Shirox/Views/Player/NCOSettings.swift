@@ -1,6 +1,7 @@
 #if os(iOS)
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct NCOButton: View {
     let open: () -> Void
@@ -34,7 +35,6 @@ struct NCOSettings: View {
     @AppStorage("nco.opacity") private var opacity = 0.9
     @AppStorage("nco.scale") private var scale = 1.0
     @AppStorage("nco.speed") private var speed = 1.0
-    @AppStorage("nco.limit") private var limit = 32
     @AppStorage("nco.words") private var words = ""
     @AppStorage("nco.users") private var users = ""
     @AppStorage("nco.linkDelete") private var linkDelete = true
@@ -50,14 +50,15 @@ struct NCOSettings: View {
                     ForEach(NCOSource.allCases, id: \.self) { src in Text(src.rawValue).tag(src) }
                 }
             } footer: {
-                Text("再生中は吹き出しをタップして表示切替、長押しで検索・設定。自動取得は作品情報をAniListと取得元に送信します。実況は日時指定が必要です。保存済みの話は選択済みの取得元を優先します。")
+                Text("再生中は吹き出しをタップして表示切替、長押しで検索・設定。自動取得は作品情報をAniListと取得元に送信します。一致しない時は「保存と検索」で候補を選択してください。")
             }
+            NCOAmountControls()
             if let episode { NCOEpisodeControls(episode: episode).id(episode.key) }
+            NCODensity()
             Section("表示") {
                 slider("透明度", $opacity, 0.1...1)
                 slider("文字サイズ", $scale, 0.5...2)
                 slider("表示速度", $speed, 0.5...2)
-                Stepper("同時表示 \(limit) 件", value: $limit, in: 1...80)
             }
             Section("非表示にする項目（1行に1件）") {
                 Text("NGワード").font(.caption)
@@ -98,6 +99,95 @@ struct NCOSettings: View {
     }
 }
 
+private struct NCOAmountControls: View {
+    @AppStorage("nco.amount") private var amount = 10000
+    @AppStorage("nco.easy") private var easy = true
+    @AppStorage("nco.mix") private var mix = false
+
+    var body: some View {
+        Section {
+            Picker("取得上限（1話合計）", selection: $amount) {
+                ForEach([1000, 5000, 10000, 30000, 50000, 100000], id: \.self) { n in
+                    Text("\(n) 件").tag(n)
+                }
+                Text("取得可能な全件").tag(0)
+            }
+            Toggle("かんたんコメント", isOn: $easy).switchTint()
+            Toggle("同じ話のコメントを合成", isOn: $mix).switchTint()
+        } footer: {
+            Text("変更後は再取得してください。合成時は動画と同じ話のニコ生上映会をnicologでも検索します。番組表の実況とニコ生XMLは手動で追加できます。権限・通信・メモリの制限で上限未満になる場合があります。全件でも端末保護のため最大20万件です。")
+        }
+    }
+}
+
+private struct NCODensity: View {
+    @AppStorage("nco.limit") private var limit = 50
+    @AppStorage("nco.overlap") private var overlap = false
+    @AppStorage("nco.full") private var full = false
+    @AppStorage("nco.spacing") private var spacing = 3.0
+    @AppStorage("nco.adaptive") private var adaptive = true
+    @AppStorage("nco.preset") private var preset = 50
+
+    var body: some View {
+        Section {
+            Picker("表示プリセット", selection: $preset) {
+                Text("標準 ・ 50").tag(50)
+                Text("高密度 ・ 150").tag(150)
+                Text("弾幕 ・ 300").tag(300)
+                Text("超弾幕 ・ 500").tag(500)
+                Text("限界 ・ 1,000").tag(1000)
+                Text("カスタム").tag(0)
+            }
+            .onChangeOf(preset) { value in
+                guard value > 0 else { return }
+                limit = value
+                overlap = value >= 150
+                full = value >= 150
+                spacing = value == 50 ? 3 : 0
+            }
+            if preset == 0 {
+                Slider(value: Binding(get: { Double(limit) }, set: { limit = Int($0) }), in: 1...1000, step: 1)
+                Stepper("同時表示 \(limit) 件", value: $limit, in: 1...1000)
+            }
+            Toggle("空き行がなくても重ねる", isOn: $overlap).switchTint()
+            Toggle("映像の全高を使う", isOn: $full).switchTint()
+            Stepper("行間 \(Int(spacing)) pt", value: $spacing, in: 0...20, step: 1)
+            Toggle("再生優先の自動負荷調整", isOn: $adaptive).switchTint()
+        } header: {
+            Text("表示密度")
+        } footer: {
+            Text("同時表示の上限です。投稿の少ない区間でコメントを複製しません。全高表示では字幕に重なることがあります。")
+        }
+    }
+}
+
+private struct NCOTrackInfo: View {
+    let track: NCOTrack
+    @AppStorage private var shift: Int
+    @AppStorage("nco.shiftRevision") private var revision = 0
+
+    init(_ track: NCOTrack, episode: NCOEpisode) {
+        self.track = track
+        _shift = AppStorage(wrappedValue: 0, track.offsetKey(episode))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(track.candidate.title).font(.subheadline)
+            Text("\(track.id) ・ \(track.candidate.id)").font(.caption).textSelection(.enabled)
+            Text("取得 \(track.fetched) 件 ・ 保存 \(track.rows.count) 件").font(.caption)
+            if track.candidate.source == .video {
+                Text("うち、かんたん \(track.rows.filter { $0.id.hasPrefix("nv:easy:") }.count) 件").font(.caption)
+            }
+            if !track.verified { Text("自動照合なし ・ 合成対象外").font(.caption) }
+            if let notice = track.notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
+            Stepper(value: $shift, in: -36000...36000) {
+                Text("取得元の補正 \(String(format: "%+.1f", Double(shift) / 10)) 秒")
+            }.onChangeOf(shift) { revision += 1 }
+        }
+    }
+}
+
 private struct NCOEpisodeControls: View {
     let episode: NCOEpisode
     @AppStorage private var delay: Int
@@ -109,6 +199,8 @@ private struct NCOEpisodeControls: View {
     @State private var results: [NCOCandidate] = []
     @State private var message = ""
     @State private var saved = ""
+    @State private var tracks: [NCOTrack] = []
+    @State private var importing = false
     @State private var busy = false
     @State private var historical = false
     @State private var date = Date().addingTimeInterval(-3600)
@@ -136,6 +228,7 @@ private struct NCOEpisodeControls: View {
         }
         Section("保存と検索") {
             if !saved.isEmpty { Text(saved).font(.footnote) }
+            ForEach(tracks) { track in NCOTrackInfo(track, episode: episode) }
             if busy { ProgressView() }
             if !message.isEmpty { Text(message).font(.footnote).foregroundStyle(.secondary) }
             Group {
@@ -145,6 +238,9 @@ private struct NCOEpisodeControls: View {
                 }
                 if source == .live {
                     liveControls
+                } else if source == .broadcast {
+                    Button("ニコ生のコメントXMLを読み込む") { importing = true }
+                    Text("ファイル名は「作品名 第1話.xml」などの形式にしてください。vpos付きの保存済みログを使用します。").font(.footnote)
                 } else {
                     searchControls
                 }
@@ -154,10 +250,23 @@ private struct NCOEpisodeControls: View {
         .task(id: revision) {
             if let record = await NCOStore.shared.read(episode) {
                 let size = await NCOStore.shared.bytes(episode)
-                let when = record.candidate.when.map { Date(timeIntervalSince1970: Double($0)).formatted() } ?? ""
-                saved = "\(record.candidate.title) \(when)\n\(record.candidate.source.rawValue) ・ \(record.comments.count) 件 ・ " +
-                    ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
-            } else { saved = "" }
+                tracks = record.tracks
+                let note = record.legacy ? "旧版の保存分 ・ 再照合が必要です" : "重複除去後の保存件数"
+                saved = "\(note) ・ \(record.count) 件 ・ " + ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+            } else { saved = ""; tracks = [] }
+            let status = await NCOStore.shared.status(episode)
+            if !status.0.isEmpty { message = status.0; results = status.1 }
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.xml]) { result in
+            do {
+                let url = try result.get()
+                let granted = url.startAccessingSecurityScopedResource()
+                defer { if granted { url.stopAccessingSecurityScopedResource() } }
+                guard let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                      size < 24 * 1024 * 1024 else { throw NCOError.invalid }
+                let choice = NCOCandidate(id: url.lastPathComponent, title: url.lastPathComponent, source: .broadcast)
+                download(choice, xml: try Data(contentsOf: url))
+            } catch { message = error.localizedDescription }
         }
         .onChangeOf(source) { results = []; message = "" }
         .confirmationDialog("保存したコメントを削除しますか？", isPresented: $confirmDelete) {
@@ -173,7 +282,7 @@ private struct NCOEpisodeControls: View {
         }
         if !results.isEmpty {
             Section("候補を選んで保存") {
-                ForEach(results) { item in
+                ForEach(results, id: \.resultID) { item in
                     Button {
                         var selection = item
                         if selection.source == .video && historical { selection.when = Int(date.timeIntervalSince1970) }
@@ -181,8 +290,11 @@ private struct NCOEpisodeControls: View {
                     } label: {
                         VStack(alignment: .leading) {
                             Text(item.title)
+                            if let start = item.start {
+                                Text("\(item.id) ・ \(Date(timeIntervalSince1970: Double(start)).formatted())").font(.caption)
+                            }
                             if item.source == .video {
-                                Text("\(item.id) ・ \(item.seconds / 60)分 ・ \(item.count) 件")
+                                Text("\(item.id) ・ \(item.seconds)秒 ・ 動画の総数 \(item.count) 件")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }
@@ -195,12 +307,15 @@ private struct NCOEpisodeControls: View {
 
     @ViewBuilder private var searchControls: some View {
         TextField("自動照合用の日本語作品名（任意）", text: $alias)
-        Button("作品名と話数で再検索して保存") { download(rematch: true) }
+        Button("保存先を再照合して取得") { download(rematch: true) }
         TextField(source == .video ? "検索語・動画ID・URL" : "作品名", text: $query)
             .textInputAutocapitalization(.never).autocorrectionDisabled()
         if source == .video {
             Toggle("過去の日時を指定", isOn: $historical)
-            if historical { DatePicker("取得時点", selection: $date, in: ...Date()) }
+            if historical {
+                DatePicker("取得時点", selection: $date, in: ...Date())
+                Text("日時指定は未ログイン時に拒否される場合があります。").font(.caption)
+            }
         }
         Button("候補を検索") {
             busy = true
@@ -220,6 +335,18 @@ private struct NCOEpisodeControls: View {
     }
 
     @ViewBuilder private var liveControls: some View {
+        Button("番組表で同じ話の実況を探す") {
+            busy = true
+            Task {
+                defer { busy = false }
+                do {
+                    let target = await NCOStore.shared.query(episode)
+                    results = try await NCOPrograms.search(target)
+                    message = results.isEmpty ? "一致する放送がありません" : "放送を選択してください"
+                } catch { message = error.localizedDescription }
+            }
+        }
+        Text("日時だけで指定した実況は合成できません。").font(.caption)
         TextField("実況チャンネルID（例 jk1）", text: $channel).textInputAutocapitalization(.never)
         DatePicker("放送開始", selection: $date, in: ...Date())
         Stepper("放送時間 \(minutes) 分", value: $minutes, in: 1...360)
@@ -235,18 +362,21 @@ private struct NCOEpisodeControls: View {
         }
     }
 
-    private func download(_ candidate: NCOCandidate? = nil, latest: Bool = false, rematch: Bool = false) {
+    private func download(_ candidate: NCOCandidate? = nil, latest: Bool = false, rematch: Bool = false, xml: Data? = nil) {
         busy = true
         message = ""
         Task {
             defer { busy = false }
             do {
                 let record = try await NCOStore.shared.refresh(episode, source: source, selection: candidate,
-                                                               latest: latest, rematch: rematch)
-                message = "\(record.comments.count) 件を保存しました"
+                                                               latest: latest, rematch: rematch, xml: xml)
+                message = "\(record.count) 件を保存しました"
                 results = []
                 revision += 1
-            } catch { message = error.localizedDescription }
+            } catch {
+                message = error.localizedDescription
+                if case NCOError.ambiguous(let choices) = error { results = choices }
+            }
         }
     }
 }
@@ -258,6 +388,7 @@ private struct NCODownloadList: View {
     @State private var selected = Set<String>()
     @State private var busy = false
     @State private var status = ""
+    @State private var rematch = false
     @State private var failures: [String] = []
     @State private var batch: Task<Void, Never>?
 
@@ -275,6 +406,7 @@ private struct NCODownloadList: View {
                 if busy {
                     Button("中止") { batch?.cancel() }
                 } else if !list.isEmpty {
+                    Toggle("保存済みの候補を再照合", isOn: $rematch).switchTint()
                     Button("すべて選択／解除") {
                         selected = selected.isEmpty ? Set(list.map(\.key)) : []
                     }
@@ -316,7 +448,7 @@ private struct NCODownloadList: View {
                 guard manager.items.contains(where: { NCOEpisode($0).key == ep.key }) else { continue }
                 status = "\(index + 1) / \(list.count) ・ \(ep.title) 第\(ep.number)話"
                 do {
-                    _ = try await NCOStore.shared.refresh(ep, source: source, latest: true)
+                    _ = try await NCOStore.shared.refresh(ep, source: source, latest: true, rematch: rematch)
                     success += 1
                 } catch {
                     if !Task.isCancelled { failures.append("\(ep.title) 第\(ep.number)話 ・ \(error.localizedDescription)") }

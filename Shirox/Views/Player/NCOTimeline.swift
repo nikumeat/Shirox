@@ -50,3 +50,42 @@ extension Array where Element == NCOComment {
         }
     }
 }
+
+// At most one predecessor per row is needed when overlap is disabled. Once a later
+// scroll can follow it without overtaking, all earlier comments will clear first.
+struct NCOLanes {
+    private var slots: [NCOTrajectory?] = []
+    private var overflow = 0
+
+    mutating func reset(count: Int) {
+        slots = Array(repeating: nil, count: max(count, 1))
+        overflow = 0
+    }
+
+    mutating func place(_ path: NCOTrajectory, screen: Double, span: Int, overlap: Bool) -> Int? {
+        let height = min(slots.count, max(span, 1))
+        let last = slots.count - height
+        let reverse = path.placement == .bottom
+        for index in 0...last {
+            let start = reverse ? last - index : index
+            let range = start..<(start + height)
+            if range.allSatisfy({ i in
+                guard let old = slots[i] else { return true }
+                return path.canFollow(old, screen: screen)
+            }) {
+                for i in range { slots[i] = path }
+                return start
+            }
+        }
+        guard overlap else { return nil }
+        let slot = overflow % (last + 1)
+        overflow += 1
+        return reverse ? last - slot : slot
+    }
+}
+
+extension NCOComment {
+    var placement: NCOPosition {
+        commands.contains("ue") ? .top : commands.contains("shita") ? .bottom : .scroll
+    }
+}

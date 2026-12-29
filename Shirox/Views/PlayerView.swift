@@ -391,7 +391,7 @@ struct PlayerView: View {
 
             #if os(iOS)
             if let engine, let context = currentContext, !castManager.isConnected, !mpvOnExternalDisplay {
-                let episode = NCOEpisode(context)
+                let episode = NCOEpisode(context, duration: duration)
                 NCOOverlay(episode: episode, engine: engine, filled: isFilled)
                     .id(episode.key)
                     .modifier(UprightLift(isOn: liftsPicture))
@@ -824,7 +824,7 @@ struct PlayerView: View {
         #if os(iOS)
         .sheet(isPresented: $showComments, onDismiss: { scheduleHide() }) {
             NavigationStack {
-                NCOSettings(episode: currentContext.map { NCOEpisode($0) })
+                NCOSettings(episode: currentContext.map { NCOEpisode($0, duration: duration) })
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
                             Button("完了") { showComments = false }

@@ -7,7 +7,7 @@ struct Live {
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = NCOStore(directory: dir)
         var failures = 0
-        for source in NCOSource.allCases {
+        for source in NCOSource.allCases where source != .broadcast {
             do {
                 let candidate: NCOCandidate
                 if source == .live {

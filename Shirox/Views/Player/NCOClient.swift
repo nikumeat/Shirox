@@ -9,7 +9,7 @@ import FoundationXML
 
 struct NCOComment: Codable, Equatable {
     let id: String
-    let time: Double
+    var time: Double
     let body: String
     let user: String
     let commands: [String]
@@ -26,18 +26,24 @@ struct NCOComment: Codable, Equatable {
 enum NCOSource: String, Codable, CaseIterable {
     case video = "ニコニコ動画"
     case nicolog = "nicolog"
+    case broadcast = "ニコ生（保存XML）"
     case live = "ニコニコ実況（日時指定）"
 }
 
 struct NCOCandidate: Identifiable, Codable, Equatable {
     let id: String
-    let title: String
+    var title: String
     var channel = false
     var seconds = 0
     var count = 0
     var source: NCOSource = .video
     var start: Int?
     var when: Int?
+    var channelID: Int?
+    var genre: String?
+    var tags: String?
+    var programID: String?
+    var resultID: String { programID ?? id }
 
     static func fold(_ s: String) -> String {
         s.precomposedStringWithCompatibilityMapping.lowercased()
@@ -45,29 +51,43 @@ struct NCOCandidate: Identifiable, Codable, Equatable {
     }
 
     func matches(title name: String, episode: Int) -> Bool {
-        let name = Self.fold(name)
-        let text = Self.fold(title)
-        guard !name.isEmpty, text.hasPrefix(name) else { return false }
-        let suffix = String(text.dropFirst(name.count))
-        // Require an episode marker, including zero-padded forms. Don't match 1 against 10 or 11.
-        let pattern = #"^[「『【(・:〜~\-]*(?:第0*([0-9]+)(?:話|幕|回|夜)|0*([0-9]+)話|(?:#|ep\.?|episode|page|story|其ノ)0*([0-9]+)(?![0-9.]))"#
-        guard let range = suffix.range(of: pattern, options: .regularExpression) else { return false }
-        return Int(suffix[range].filter(\.isNumber)) == episode
+        NCOQuery(title: name, episode: episode).score(self, checkPublisher: false) != nil
     }
 }
 
 enum NCOError: LocalizedError {
     case invalid, noMatch, empty, superseded
     case service(String)
+    case ambiguous([NCOCandidate])
     var errorDescription: String? {
         switch self {
         case .invalid: return "取得先の応答または入力を確認してください"
-        case .noMatch: return "一致する話がありません。作品名か動画IDで検索してください"
+        case .noMatch, .ambiguous: return "一致する話がありません。作品名か動画IDで検索してください"
         case .empty: return "取得できるコメントがありません"
         case .superseded: return "別の操作により中止しました"
         case .service(let status): return "取得先のエラー \(status)"
         }
     }
+}
+
+struct NCOFetchOptions {
+    var limit: Int = 10000
+    var easy = true
+    var mix = false
+    var requested: Int { limit > 0 ? limit : Int.max }
+    var ceiling: Int { min(requested, 200000) }
+    static var preferences: Self {
+        let prefs = UserDefaults.standard
+        return Self(limit: prefs.object(forKey: "nco.amount") as? Int ?? 10000,
+                    easy: prefs.object(forKey: "nco.easy") as? Bool ?? true,
+                    mix: prefs.bool(forKey: "nco.mix"))
+    }
+}
+
+struct NCOFetch {
+    var candidate: NCOCandidate
+    var rows: [NCOComment]
+    var notice: String?
 }
 
 private actor NCOPacer {
@@ -92,7 +112,7 @@ enum NCOClient {
         return URLSession(configuration: config)
     }()
 
-    private static func data(_ address: String, query: [String: String] = [:], post: Object? = nil,
+    static func data(_ address: String, query: [String: String] = [:], post: Object? = nil,
                              threads: Bool = false) async throws -> Data {
         try Task.checkCancellation()
         guard var parts = URLComponents(string: address), parts.scheme == "https" else { throw NCOError.invalid }
@@ -116,7 +136,11 @@ enum NCOClient {
         }
         let (body, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw NCOError.invalid }
-        guard http.statusCode == 200 else { throw NCOError.service("HTTP \(http.statusCode)") }
+        guard http.statusCode == 200 else {
+            let meta = (try? JSONSerialization.jsonObject(with: body) as? Object)?["meta"] as? Object
+            let code = meta?["errorCode"] as? String ?? ""
+            throw NCOError.service("HTTP \(http.statusCode) \(code)")
+        }
         guard body.count <= 24 * 1024 * 1024 else { throw NCOError.service("24 MB 超") }
         return body
     }
@@ -129,7 +153,7 @@ enum NCOClient {
         return root
     }
 
-    static func search(_ text: String, source: NCOSource) async throws -> [NCOCandidate] {
+    static func search(_ text: String, source: NCOSource, official: Bool = false) async throws -> [NCOCandidate] {
         let term = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return [] }
         if source == .nicolog { return try await files(term) }
@@ -137,37 +161,49 @@ enum NCOClient {
         let id = URL(string: term)?.lastPathComponent ?? term
         if isVideoID(id) { return [NCOCandidate(id: id, title: id)] }
         try await NCOPacer.shared.wait()
-        let body = try await data("https://snapshot.search.nicovideo.jp/api/v2/snapshot/video/contents/search", query: [
-            "q": term, "targets": "title", "fields": "contentId,title,channelId,lengthSeconds,commentCounter",
+        var query = [
+            "q": term, "targets": "title", "fields": "contentId,title,channelId,lengthSeconds,commentCounter,genre,tags",
             "filters[commentCounter][gt]": "0", "_sort": "-commentCounter", "_limit": "100", "_context": "Shirox"
-        ])
+        ]
+        if official {
+            query["filters[genre.keyword][0]"] = "アニメ"
+            query["_sort"] = "-startTime"
+        }
+        let body = try await data("https://snapshot.search.nicovideo.jp/api/v2/snapshot/video/contents/search", query: query)
         guard let rows = try json(body)["data"] as? [Object] else { throw NCOError.invalid }
         return rows.compactMap { row in
             guard let title = row["title"] as? String, let id = row["contentId"] as? String else { return nil }
             return NCOCandidate(id: id, title: title, channel: row["channelId"] is Int,
-                                seconds: row["lengthSeconds"] as? Int ?? 0, count: row["commentCounter"] as? Int ?? 0)
+                                seconds: row["lengthSeconds"] as? Int ?? 0, count: row["commentCounter"] as? Int ?? 0,
+                                channelID: row["channelId"] as? Int, genre: row["genre"] as? String,
+                                tags: row["tags"] as? String)
         }
     }
 
-    static func automatic(_ name: String, episode: Int, source: NCOSource) async throws -> NCOCandidate {
-        guard source != .live else { throw NCOError.noMatch }
-        let queries = source == .video ? ["\(name) \(episode)話", name] : [name]
-        for q in queries {
-            let results = try await search(q, source: source)
-            let matches = results.filter { $0.matches(title: name, episode: episode) }
-            if let match = matches.first(where: { $0.channel }) ?? matches.first { return match }
+    static func automatic(_ name: String, episode: Int, source: NCOSource,
+                          subtitle: String? = nil, duration: Int? = nil) async throws -> NCOCandidate {
+        let target = NCOQuery(title: name, episode: episode, subtitle: subtitle, duration: duration)
+        guard source == .video || source == .nicolog else { throw NCOError.noMatch }
+        var found: [NCOCandidate] = []
+        var seen = Set<String>()
+        for term in source == .video ? target.searches : [name] {
+            let results = try await search(term, source: source, official: true)
+            found += results.filter { seen.insert($0.id).inserted }
+            if let best = target.choose(found), best.channelID != 2632720 { return best }
         }
-        throw NCOError.noMatch
+        if let best = target.choose(found) { return best }
+        throw NCOError.ambiguous(found.filter { $0.channel || $0.source != .video })
     }
 
     private static func isVideoID(_ id: String) -> Bool {
         id.range(of: #"^[a-z]{2}[0-9]+$"#, options: .regularExpression) != nil
     }
 
-    static func fetch(_ candidate: NCOCandidate) async throws -> [NCOComment] {
+    static func fetch(_ candidate: NCOCandidate, options: NCOFetchOptions) async throws -> NCOFetch {
         let rows: [NCOComment]
         switch candidate.source {
-        case .video: rows = try await video(candidate)
+        case .video: return try await video(candidate, options: options)
+        case .broadcast: throw NCOError.invalid
         case .live:
             guard let start = candidate.start, (1...21600).contains(candidate.seconds),
                   candidate.id.range(of: #"^jk[0-9]+$"#, options: .regularExpression) != nil else { throw NCOError.invalid }
@@ -183,10 +219,11 @@ enum NCOClient {
         }
         let normalized = NCOComment.normalized(rows)
         guard !normalized.isEmpty else { throw NCOError.empty }
-        return normalized
+        return NCOFetch(candidate: candidate, rows: Array(normalized.prefix(options.ceiling)),
+                        notice: normalized.count > options.ceiling ? "取得上限に到達" : nil)
     }
 
-    static func watch(_ body: Data) throws -> Object {
+    static func watch(_ body: Data, easy: Bool = false) throws -> Object {
         guard let response = (try json(body)["data"] as? Object)?["response"] as? Object else { throw NCOError.invalid }
         let payload = (response["$watchV4"] as? Object)?["data"] as? Object ?? response
         guard let comment = payload["comment"] as? Object, var nv = comment["nvComment"] as? Object,
@@ -195,38 +232,108 @@ enum NCOClient {
         }
         let ignore = (comment["threads"] as? [Object] ?? []).filter {
             let label = $0["label"] as? String ?? ""
-            return label.contains("easy") || label.contains("extra") || label == "ai"
+            return (!easy && label.contains("easy")) || label.contains("extra") || label == "ai"
         }
         params["language"] = "ja-jp"
         params["targets"] = targets.filter { target in
-            guard let fork = target["fork"] as? String, fork == "main" || fork == "owner" else { return false }
+            guard let fork = target["fork"] as? String, fork == "main" || fork == "owner" || (easy && fork == "easy") else { return false }
             return !ignore.contains { $0["forkLabel"] as? String == fork && string($0["id"]) == string(target["id"]) }
         }
         nv["params"] = params
         return nv
     }
 
-    private static func video(_ candidate: NCOCandidate) async throws -> [NCOComment] {
+    static func video(_ candidate: NCOCandidate, options: NCOFetchOptions) async throws -> NCOFetch {
         guard isVideoID(candidate.id) else { throw NCOError.invalid }
-        let nv = try await watch(data("https://www.nicovideo.jp/watch/" + candidate.id,
-                                      query: ["responseType": "json", "nvpcClientVersion": "1"]))
+        let body = try await data("https://www.nicovideo.jp/watch/" + candidate.id,
+                                  query: ["responseType": "json", "nvpcClientVersion": "1"])
+        let nv = try watch(body, easy: options.easy)
         guard let server = nv["server"] as? String, let host = URL(string: server)?.host,
               host.hasSuffix(".nicovideo.jp"), let key = nv["threadKey"] as? String,
               let params = nv["params"] as? Object else { throw NCOError.invalid }
-        var additionals: [String: Int] = [:]
-        additionals["when"] = candidate.when
-        let body = try await data("https://\(host)/v1/threads",
-                                  post: ["threadKey": key, "params": params, "additionals": additionals], threads: true)
-        return try videoRows(body)
+        var info = candidate
+        if let response = (try json(body)["data"] as? Object)?["response"] as? Object {
+            let payload = (response["$watchV4"] as? Object)?["data"] as? Object ?? response
+            if let video = payload["video"] as? Object {
+                guard string(video["id"]) == candidate.id else { throw NCOError.invalid }
+                info.title = video["title"] as? String ?? info.title
+                info.seconds = video["duration"] as? Int ?? info.seconds
+            }
+            if let owner = ((payload["metadata"] as? Object)?["jsonLd"] as? Object)?["owner"] as? Object {
+                info.channel = owner["type"] as? String == "channel"
+                info.channelID = info.channel ? Int(string(owner["id"]).dropFirst(2)) : nil
+            }
+            info.genre = (payload["genre"] as? Object)?["label"] as? String ?? info.genre
+        }
+        var result = NCOFetch(candidate: info, rows: [])
+        var seen = Set<String>()
+        var cursor = candidate.when
+        var requestParams = params
+        let formatter = ISO8601DateFormatter()
+        while true {
+            try Task.checkCancellation()
+            var extra: [String: Int] = [:]
+            if let cursor {
+                extra = ["when": cursor, "res_from": -1000]
+                try await Task.sleep(nanoseconds: 1_100_000_000)
+            }
+            let page: Data
+            do {
+                page = try await data("https://\(host)/v1/threads",
+                    post: ["threadKey": key, "params": requestParams, "additionals": extra], threads: true)
+                _ = try json(page)
+            } catch {
+                try Task.checkCancellation()
+                if result.rows.isEmpty { throw error }
+                result.notice = "過去分を停止 ・ \(error.localizedDescription)"
+                break
+            }
+            guard let threads = (try json(page)["data"] as? Object)?["threads"] as? [Object] else { throw NCOError.invalid }
+            let added = NCOComment.normalized(parseRows(threads)).filter { seen.insert($0.id).inserted }
+            if added.isEmpty { break }
+            // Distribute a small requested sample over the entire video, never just its first minutes.
+            let remaining = options.ceiling - result.rows.count
+            if remaining < added.count {
+                result.rows += (0..<remaining).map { added[$0 * added.count / remaining] }
+            } else {
+                result.rows += added
+            }
+            if result.rows.count >= options.ceiling {
+                if options.ceiling < options.requested { result.notice = "メモリ保護のため取得を停止" }
+                break
+            }
+            // nco-utils paginates only the largest main thread. A missing permission, repeated
+            // cursor or duplicate-only response ends pagination. No fallback to another video.
+            let main = threads.filter { string($0["fork"]) == "main" }.max {
+                ($0["commentCount"] as? Int ?? 0) < ($1["commentCount"] as? Int ?? 0)
+            }
+            guard let main, let comments = main["comments"] as? [Object],
+                  let oldest = comments.min(by: { ($0["no"] as? Int ?? 0) < ($1["no"] as? Int ?? 0) }),
+                  (oldest["no"] as? Int ?? 0) >= 5,
+                  let date = formatter.date(from: string(oldest["postedAt"])) else { break }
+            let next = Int(date.timeIntervalSince1970)
+            guard next < (cursor ?? Int.max) else { break }
+            cursor = next
+            requestParams["targets"] = [["id":string(main["id"]), "fork":"main"]]
+        }
+        guard !result.rows.isEmpty else { throw NCOError.empty }
+        result.rows.sort { $0.time < $1.time }
+        return result
     }
 
     static func videoRows(_ body: Data) throws -> [NCOComment] {
         guard let threads = (try json(body)["data"] as? Object)?["threads"] as? [Object] else { throw NCOError.invalid }
-        return threads.flatMap { thread -> [NCOComment] in
-            let prefix = string(thread["id"]) + ":" + string(thread["fork"]) + ":"
+        return parseRows(threads)
+    }
+
+    private static func parseRows(_ threads: [Object]) -> [NCOComment] {
+        threads.flatMap { thread -> [NCOComment] in
+            let prefix = "nv:" + string(thread["fork"]) + ":"
             return (thread["comments"] as? [Object] ?? []).compactMap { row in
                 guard let ms = row["vposMs"] as? Double, let text = row["body"] as? String else { return nil }
-                return NCOComment(id: prefix + string(row["id"] ?? row["no"]), time: ms / 1000,
+                let id = string(row["id"])
+                let key = id.isEmpty ? string(thread["id"]) + ":" + string(row["no"]) : id
+                return NCOComment(id: prefix + key, time: ms / 1000,
                                   body: text, user: string(row["userId"]), commands: row["commands"] as? [String] ?? [])
             }
         }
@@ -269,7 +376,7 @@ enum NCOClient {
             let path = root + "/" + dir
             let entries = try await nicolog("list", path: path)["content"] as? [Object] ?? []
             for entry in entries {
-                guard let file = entry["name"] as? String, file.hasSuffix(".xml") else { continue }
+                guard let file = entry["name"] as? String, file.hasSuffix(".xml"), !file.hasSuffix("_raw.xml"), !file.hasSuffix("一挙放送.xml"), !file.hasSuffix("振り返り上映会.xml") else { continue }
                 results.append(NCOCandidate(id: path + "/" + file, title: file, source: .nicolog))
             }
         }

@@ -28,13 +28,60 @@ struct Tests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let episode = NCOEpisode(title: name, number: 1, aniListID: 42)
         let store = NCOStore(directory: dir)
-        try await store.save(NCORecord(candidate: NCOCandidate(id: "so1", title: name), saved: Date(), comments: rows), for: episode)
+        try await store.save(NCORecord(tracks: [NCOTrack(candidate: NCOCandidate(id: "so1", title: name), rows: rows, verified: true, fetched: rows.count)]), for: episode)
         let stored = await NCOStore(directory: dir).read(episode)
         let bytes = await store.bytes()
         precondition(stored?.comments == rows && bytes > 0)
         try await store.remove(episode)
         let after = await store.bytes()
         precondition(after == 0)
+        let pop = NCOQuery(title: "ポプテピピック", episode: 1, subtitle: "出会い", duration: 1422)
+        let official = NCOCandidate(id: "so32488250", title: "ポプテピピック　#1「出会い」", channel: true,
+                                    seconds: 1422, channelID: 2635052, genre: "アニメ")
+        let reaction = NCOCandidate(id: "sm33015025", title: "ポプテピピック 1話（クイーンネキ参入）外国人の反応【日本語字幕】",
+                                    seconds: 1525, count: 749, genre: "アニメ")
+        precondition(pop.choose([reaction]) == nil)
+        precondition(pop.choose([reaction, official])?.id == official.id)
+        for marker in ["#1", "#01", "＃０１", "第1話", "1話", "第一話", "ep.01", "Episode 1"] {
+            var copy = official
+            copy.title = "ポプテピピック \(marker) 出会い"
+            precondition(pop.score(copy) != nil, marker)
+        }
+        for suffix in ["第2期 #1", "第1話 考察", "#01 外国人の反応", "第1話 MAD", "第1話〜第5話",
+                       "第1話まとめ", "#1実況", "#1リアクション", "#1切り抜き", "第1話 比較", "第11話"] {
+            var copy = official
+            copy.title = "ポプテピピック " + suffix
+            precondition(NCOQuery(title: pop.title, episode: 1).score(copy) == nil, suffix)
+        }
+        var wrong = official
+        wrong.seconds += 16
+        precondition(pop.score(wrong) == nil)
+        wrong = official
+        wrong.title = "ポプテピピック #1「別れ」"
+        precondition(pop.score(wrong) == nil)
+        wrong = official
+        wrong.channelID = nil
+        precondition(pop.score(wrong) == nil)
+        var lanes = NCOLanes()
+        lanes.reset(count: 1)
+        precondition(lanes.place(first, screen: 600, span: 1, overlap: false) == 0)
+        precondition(lanes.place(long, screen: 600, span: 1, overlap: false) == nil)
+        precondition(lanes.place(long, screen: 600, span: 1, overlap: true) != nil)
+        let program = "<ProgLookupResponse><ProgItems><ProgItem><PID>5</PID><TID>7</TID><Count>1</Count><ChID>19</ChID><StTime>2018-01-07 01:00:00</StTime><EdTime>2018-01-07 01:30:00</EdTime><STSubTitle>出会い</STSubTitle></ProgItem></ProgItems></ProgLookupResponse>"
+        let shows = try NCOPrograms.parse(Data(program.utf8), id: "7", title: pop.title, target: pop)
+        precondition(shows.first?.id == "jk9" && shows.first?.seconds == 1800)
+        let archive = NCOTrack(candidate: shows[0], rows: rows, verified: true, fetched: rows.count)
+        let sameText = NCOComment(id: "unique", time: rows[0].time, body: rows[0].body, user: "second", commands: [])
+        let primary = NCOTrack(candidate: official, rows: [rows[0], sameText], verified: true, fetched: 2)
+        let mix = NCORecord.combine([primary, archive], limit: 10)
+        precondition(mix.flatMap(\.rows).count == 3)
+        precondition(NCORecord.combine([primary, archive], limit: 2).flatMap(\.rows).count == 2)
+        var unchecked = archive
+        unchecked.verified = false
+        precondition(NCORecord.combine([primary, unchecked], limit: 10).count == 1)
+        let legacy = #"{"candidate":{"id":"sm33015025","title":"ポプテピピック 1話 外国人の反応","channel":false,"seconds":1525,"count":749,"source":"ニコニコ動画"},"saved":1234,"comments":[]}"#
+        let migrated = try JSONDecoder().decode(NCORecord.self, from: Data(legacy.utf8))
+        precondition(migrated.legacy && !migrated.tracks[0].verified)
         print("NCOverlay tests passed")
     }
 }

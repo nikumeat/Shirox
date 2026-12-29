@@ -1,6 +1,7 @@
 #if os(iOS)
 import SwiftUI
 import UIKit
+import QuartzCore
 
 private struct NCOAppearance: Equatable {
     let scale: Double
@@ -8,6 +9,10 @@ private struct NCOAppearance: Equatable {
     let limit: Int
     let delay: Double
     let filled: Bool
+    let overlap: Bool
+    let full: Bool
+    let spacing: Double
+    let adaptive: Bool
 }
 
 struct NCOOverlay: View {
@@ -20,12 +25,19 @@ struct NCOOverlay: View {
     @AppStorage("nco.opacity") private var opacity = 0.9
     @AppStorage("nco.scale") private var scale = 1.0
     @AppStorage("nco.speed") private var speed = 1.0
-    @AppStorage("nco.limit") private var limit = 32
+    @AppStorage("nco.limit") private var limit = 50
+    @AppStorage("nco.overlap") private var overlap = false
+    @AppStorage("nco.full") private var full = false
+    @AppStorage("nco.spacing") private var spacing = 3.0
+    @AppStorage("nco.adaptive") private var adaptive = true
+    @AppStorage("nco.easy") private var easy = true
     @AppStorage("nco.words") private var words = ""
     @AppStorage("nco.users") private var users = ""
     @AppStorage("nco.revision") private var revision = 0
     @AppStorage private var delay: Int
     @AppStorage private var seriesDelay: Int
+    @AppStorage("nco.shiftRevision") private var shiftRevision = 0
+    @State private var showHint = false
     @State private var record: NCORecord?
     @State private var rows: [NCOComment] = []
     @State private var generation = UUID()
@@ -40,33 +52,54 @@ struct NCOOverlay: View {
 
     var body: some View {
         ZStack {
+            if enabled && showHint {
+                Text("コメントの候補を確認してください ・ 吹き出しを長押し")
+                    .font(.caption).foregroundStyle(.white).padding(8).background(.black.opacity(0.7), in: Capsule())
+                    .frame(maxHeight: .infinity, alignment: .top).padding(.top, 60)
+            }
             if enabled && !rows.isEmpty {
                 NCOCanvas(engine: engine, rows: rows, generation: generation,
-                          style: NCOAppearance(scale: scale, speed: speed, limit: limit,
-                                               delay: Double(delay + seriesDelay) / 10, filled: filled))
+                          style: NCOAppearance(scale: scale, speed: speed, limit: max(1, min(1000, limit)),
+                                               delay: Double(delay + seriesDelay) / 10, filled: filled,
+                                               overlap: overlap, full: full, spacing: spacing, adaptive: adaptive))
                     .opacity(opacity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .task(id: "\(enabled)-\(auto)-\(source.rawValue)-\(revision)") {
+        .task(id: "\(episode.duration ?? 0)-\(enabled)-\(auto)-\(source.rawValue)-\(revision)") {
+            showHint = false
             guard enabled else { return }
             let store = NCOStore.shared
             let cached = await store.read(episode)
             guard !Task.isCancelled else { return }
-            record = cached
+            let durationConflict = cached?.tracks.contains { track in
+                guard track.verified, track.candidate.source == .video, let seconds = episode.duration else { return false }
+                return abs(track.candidate.seconds - seconds) > 15
+            } ?? false
+            let recheck = cached?.legacy == true || durationConflict
+            record = recheck ? nil : cached
             guard auto else { return }
-            if let cached {
+            if let cached, !recheck {
                 guard cached.candidate.when == nil, cached.candidate.source == .video,
                       Date().timeIntervalSince(cached.saved) >= 86400 else { return }
             }
-            if let fresh = try? await store.refresh(episode, source: source), !Task.isCancelled {
+            if episode.duration == nil { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+            guard !Task.isCancelled else { return }
+            if let fresh = try? await store.refresh(episode, source: source, rematch: recheck), !Task.isCancelled {
                 record = fresh
+            } else if !Task.isCancelled, record == nil {
+                let status = await store.status(episode)
+                if !status.1.isEmpty {
+                    showHint = true
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    showHint = false
+                }
             }
         }
-        .task(id: FilterKey(date: record?.saved, words: words, users: users)) {
-            let filtered = await Self.filter(record?.comments ?? [], words, users)
+        .task(id: FilterKey(date: record?.saved, words: words, users: users, revision: shiftRevision, easy: easy)) {
+            let filtered = await Self.filter(record, episode, easy, words, users)
             guard !Task.isCancelled else { return }
             rows = filtered
             generation = UUID()
@@ -77,10 +110,12 @@ struct NCOOverlay: View {
         let date: Date?
         let words: String
         let users: String
+        let revision: Int
+        let easy: Bool
     }
 
-    nonisolated private static func filter(_ rows: [NCOComment], _ words: String, _ users: String) async -> [NCOComment] {
-        rows.filtered(words: words, users: users)
+    nonisolated private static func filter(_ record: NCORecord?, _ episode: NCOEpisode, _ easy: Bool, _ words: String, _ users: String) async -> [NCOComment] {
+        record?.timeline(episode, easy: easy).filtered(words: words, users: users) ?? []
     }
 }
 
@@ -102,8 +137,9 @@ private struct NCOCanvas: UIViewRepresentable {
 private final class NCOSurface: UIView {
     private struct Active {
         let path: NCOTrajectory
-        let lane: Int
-        let label: UILabel
+        let y: CGFloat
+        let layer: CATextLayer
+        let pixels: Int
     }
 
     private weak var engine: (any PlaybackEngine)?
@@ -112,7 +148,10 @@ private final class NCOSurface: UIView {
     private var generation: UUID?
     private var style: NCOAppearance?
     private var active: [Active] = []
-    private var pool: [UILabel] = []
+    private var lanes = NCOLanes()
+    private var pixelCost = 0
+    private var pressure = 0
+    private var lastFrame: CFTimeInterval = 0
     private var cursor = 0
     private var last = -Double.infinity
     private var lastSize = CGSize.zero
@@ -170,65 +209,91 @@ private final class NCOSurface: UIView {
         let frame = CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
         if viewport.frame != frame { viewport.frame = frame }
         let duration = 5.0 / max(0.25, style.speed)
+        let size = min(40, max(12, height / 16)) * style.scale
+        let pitch = max(6, ceil(size * 1.65) + style.spacing)
+        let area = style.full ? height : height * 0.84
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         if lastSize != frame.size || t < last || t - last > 0.6 {
             lastSize = frame.size
             cursor = rows.firstIndex(atOrAfter: t - duration)
-            for entry in active { recycle(entry.label) }
+            for entry in active { entry.layer.removeFromSuperlayer() }
             active.removeAll(keepingCapacity: true)
-        } else if t == last { return }
+            pixelCost = 0
+            lanes.reset(count: Int(area / pitch))
+        } else if t == last && cursor >= rows.firstIndex(atOrAfter: t.nextUp) { return }
         last = t
+        if style.adaptive && target == 30 && lastFrame > 0 {
+            let cost = now - lastFrame
+            if cost > 0.052 { pressure = min(40, pressure + 4) }
+            else { pressure = max(0, pressure - 1) }
+        } else { pressure = 0 }
+        lastFrame = now
+        let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+        let trim = style.adaptive && (hot || pressure >= 12)
+        let cap = trim ? max(1, style.limit / 2) : style.limit
         for i in active.indices.reversed() where active[i].path.start + active[i].path.duration <= t {
-            recycle(active.remove(at: i).label)
+            let expired = active.remove(at: i)
+            pixelCost -= expired.pixels
+            expired.layer.removeFromSuperlayer()
         }
-
-        let size = min(40, max(12, height / 16)) * style.scale
-        let pitch = ceil(size * 1.75) + 6
-        // Leave space for subtitles even when many bottom-fixed posts arrive at once.
-        let lanes = max(1, Int(height * 0.84 / pitch))
         let end = rows.firstIndex(atOrAfter: t.nextUp)
-        // Bound work even on a seek into a burst of thousands of comments.
-        cursor = max(cursor, end - 100)
-        while cursor < end && active.count < style.limit {
+        cursor = max(cursor, end - max(cap, 100))
+        // Limit glyph shaping per tick. Late entries keep their original video timestamps.
+        var budget = trim ? 8 : 48
+        while cursor < end && active.count < cap && budget > 0 {
             let row = rows[cursor]
             cursor += 1
-            let position: NCOPosition = row.commands.contains("ue") ? .top : row.commands.contains("shita") ? .bottom : .scroll
-            let life = position == .scroll ? duration : duration * 0.7
-            if row.time + life <= t { continue }
-            let label = makeLabel(row, size: size, maxWidth: position == .scroll ? width * 2 : width)
-            let path = NCOTrajectory(start: row.time, duration: life, width: label.bounds.width, placement: position)
-            let lane = (0..<lanes).lazy.map { position == .bottom ? lanes - $0 - 1 : $0 }.first { lane in
-                self.active.allSatisfy { $0.lane != lane || path.canFollow($0.path, screen: width) }
-            }
-            guard let lane else { recycle(label); continue }
-            viewport.addSubview(label)
-            active.append(Active(path: path, lane: lane, label: label))
+            let position = row.placement
+            let life = position == .scroll ? duration : duration * 0.6
+            guard row.time + life > t else { continue }
+            budget -= 1
+            let layer = makeText(row, size: size, maxWidth: position == .scroll ? width * 2 : width,
+                                 height: area, compact: trim || style.limit > 150)
+            let pixels = Int(layer.bounds.width * layer.bounds.height * layer.contentsScale * layer.contentsScale)
+            // Keep texture memory bounded even for full-screen multi-line art.
+            guard pixels + pixelCost < 14_000_000 else { continue }
+            let path = NCOTrajectory(start: row.time, duration: life, width: layer.bounds.width, placement: position)
+            let span = Int(ceil(layer.bounds.height / pitch))
+            guard let lane = lanes.place(path, screen: width, span: span, overlap: style.overlap) else { continue }
+            let y = min(max(0, area - layer.bounds.height), Double(lane) * pitch)
+            viewport.layer.addSublayer(layer)
+            active.append(Active(path: path, y: y, layer: layer, pixels: pixels))
+            pixelCost += pixels
         }
-        cursor = end
+        if active.count >= cap { cursor = end }
         for entry in active {
             let x = entry.path.x(at: t, screen: width)
-            entry.label.center = CGPoint(x: x + entry.label.bounds.width / 2, y: pitch * (Double(entry.lane) + 0.5))
+            entry.layer.position = CGPoint(x: x, y: entry.y)
         }
     }
 
-    private func recycle(_ label: UILabel) {
-        label.removeFromSuperview()
-        if pool.count < 64 { pool.append(label) }
-    }
-
-    private func makeLabel(_ row: NCOComment, size: CGFloat, maxWidth: CGFloat) -> UILabel {
-        let label = pool.popLast() ?? UILabel()
-        let scale = row.commands.contains("big") ? 1.3 : row.commands.contains("small") ? 0.76 : 1
-        let text = row.body.components(separatedBy: .newlines).joined(separator: " ")
-        label.attributedText = NSAttributedString(string: text, attributes: [
-            .font: UIFont.systemFont(ofSize: size * scale, weight: .heavy),
-            .foregroundColor: Self.color(row.commands),
-            .strokeColor: UIColor.black, .strokeWidth: -4.0
+    // Shape only at admission, then move the cached texture through Core Animation.
+    private func makeText(_ row: NCOComment, size: CGFloat, maxWidth: CGFloat,
+                          height: CGFloat, compact: Bool) -> CATextLayer {
+        let factor = row.commands.contains("big") ? 1.3 : row.commands.contains("small") ? 0.76 : 1.0
+        var font = UIFont.systemFont(ofSize: size * factor, weight: .heavy)
+        let text = row.body as NSString
+        let measured = text.size(withAttributes: [.font: font])
+        let fit = min(1, (maxWidth - 6) / max(1, measured.width), (height - 6) / max(1, measured.height))
+        if fit < 1 { font = font.withSize(max(4, font.pointSize * fit)) }
+        let color = Self.color(row.commands)
+        let content = NSAttributedString(string: row.body, attributes: [
+            .font: font, .foregroundColor: color,
+            .strokeColor: color == .black ? UIColor.white : UIColor.black, .strokeWidth: -4.0
         ])
-        label.adjustsFontSizeToFitWidth = true
-        label.minimumScaleFactor = 0.4
-        label.sizeToFit()
-        label.bounds.size.width = min(maxWidth, label.bounds.width + 4)
-        return label
+        let bounds = content.boundingRect(with: CGSize(width: maxWidth, height: height),
+                                          options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+        let layer = CATextLayer()
+        layer.bounds = CGRect(x: 0, y: 0, width: min(maxWidth, ceil(bounds.width) + 6),
+                              height: min(height, ceil(bounds.height) + 4))
+        layer.anchorPoint = .zero
+        layer.contentsScale = compact ? 1 : 2
+        layer.alignmentMode = .center
+        layer.string = content
+        layer.drawsAsynchronously = true
+        return layer
     }
 
     private static let colors: [String: Int] = [

@@ -7,6 +7,8 @@ struct NCOEpisode: Hashable {
     let title: String
     let number: Int
     let aniListID: Int?
+    var subtitle: String?
+    var duration: Int?
 
     var series: String {
         if let id = aniListID, id > 0 { return "a-\(id)" }
@@ -23,12 +25,88 @@ struct NCOEpisode: Hashable {
     var aliasKey: String { "nco.alias." + series }
 }
 
-struct NCORecord: Codable {
-    let candidate: NCOCandidate
-    let saved: Date
-    let comments: [NCOComment]
+struct NCOTrack: Codable, Identifiable {
+    var candidate: NCOCandidate
+    var rows: [NCOComment]
+    var verified: Bool
+    var fetched: Int
+    var notice: String?
+    var id: String { candidate.source.rawValue }
+    func offsetKey(_ ep: NCOEpisode) -> String { "nco.offset." + ep.key + "." + id }
 }
 
+struct NCORecord: Codable {
+    let saved: Date
+    var tracks: [NCOTrack]
+    let legacy: Bool
+    var candidate: NCOCandidate { tracks[0].candidate }
+    var count: Int { tracks.reduce(0) { $0 + $1.rows.count } }
+    var comments: [NCOComment] { tracks.flatMap(\.rows).sorted { $0.time < $1.time } }
+
+    func timeline(_ episode: NCOEpisode, easy: Bool) -> [NCOComment] {
+        var result: [NCOComment] = []
+        result.reserveCapacity(count)
+        for track in tracks {
+            let shift = Double(UserDefaults.standard.integer(forKey: track.offsetKey(episode))) / 10
+            for row in track.rows where easy || !row.id.hasPrefix("nv:easy:") {
+                var copy = row
+                copy.time += shift
+                result.append(copy)
+            }
+        }
+        return result.sorted { ($0.time, $0.id) < ($1.time, $1.id) }
+    }
+
+    init(tracks: [NCOTrack], saved: Date = Date()) {
+        self.tracks = tracks
+        self.saved = saved
+        legacy = false
+    }
+
+    private enum CodingKeys: String, CodingKey { case tracks, saved, candidate, comments }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        saved = try fields.decode(Date.self, forKey: .saved)
+        if let current = try fields.decodeIfPresent([NCOTrack].self, forKey: .tracks), !current.isEmpty {
+            tracks = current
+            legacy = false
+        } else {
+            let candidate = try fields.decode(NCOCandidate.self, forKey: .candidate)
+            let rows = try fields.decode([NCOComment].self, forKey: .comments)
+            tracks = [NCOTrack(candidate: candidate, rows: rows, verified: false, fetched: rows.count)]
+            legacy = true
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(saved, forKey: .saved)
+        try fields.encode(tracks, forKey: .tracks)
+    }
+
+    // A single episode-wide budget. Keep each post ID once, never collapse by text or author.
+    static func combine(_ sources: [NCOTrack], limit: Int) -> [NCOTrack] {
+        var seen = Set<String>()
+        var tracks: [NCOTrack] = []
+        var remaining = limit
+        let eligible = sources.allSatisfy(\.verified) ? sources : Array(sources.prefix(1))
+        for (i, track) in eligible.enumerated() {
+            var copy = track
+            let quota = max(0, remaining - eligible.dropFirst(i + 1).reduce(0) {
+                $0 + min($1.rows.count, limit / eligible.count)
+            })
+            let unique = track.rows.filter { !seen.contains($0.id) }
+            if unique.count > quota {
+                copy.rows = (0..<quota).map { unique[$0 * unique.count / quota] }
+            } else { copy.rows = unique }
+            seen.formUnion(copy.rows.map(\.id))
+            remaining -= copy.rows.count
+            tracks.append(copy)
+        }
+        return tracks
+    }
+}
 // Disk and JSON work stay off the main actor. No tokens, URLs with signatures or playback files are stored.
 actor NCOStore {
     static let shared = NCOStore()
@@ -63,51 +141,131 @@ actor NCOStore {
         if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
     }
 
+    private var nativeTitles: [Int: String] = [:]
+    private var suggestions: [String: [NCOCandidate]] = [:]
+    private var messages: [String: String] = [:]
+
+    func status(_ episode: NCOEpisode) -> (String, [NCOCandidate]) {
+        (messages[episode.key] ?? "", suggestions[episode.key] ?? [])
+    }
+
+    func query(_ episode: NCOEpisode) async -> NCOQuery {
+        let alias = UserDefaults.standard.string(forKey: episode.aliasKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var title = episode.title
+        if let alias, !alias.isEmpty {
+            title = alias
+        } else if let id = episode.aniListID, id > 0 {
+            #if os(iOS)
+            if let cached = nativeTitles[id] {
+                title = cached
+            } else if let media = try? await AniListService.shared.detail(id: id),
+                      let native = media.title.native, !native.isEmpty {
+                nativeTitles[id] = native
+                title = native
+            }
+            #endif
+        }
+        return NCOQuery(title: title, episode: episode.number, subtitle: episode.subtitle, duration: episode.duration)
+    }
+
+    private func automatic(_ query: NCOQuery, source: NCOSource) async throws -> NCOCandidate {
+        try await NCOClient.automatic(query.title, episode: query.episode, source: source,
+                                      subtitle: query.subtitle, duration: query.duration)
+    }
+
+    private func track(_ choice: NCOCandidate, query: NCOQuery, options: NCOFetchOptions,
+                       manual: Bool, previous: NCOTrack?, xml: Data?) async throws -> NCOTrack {
+        var batch: NCOFetch
+        if let xml, choice.source == .broadcast {
+            let rows = NCOComment.normalized(try NCOXML.parse(xml))
+            guard !rows.isEmpty else { throw NCOError.empty }
+            batch = NCOFetch(candidate: choice, rows: Array(rows.prefix(options.ceiling)))
+        } else {
+            batch = try await NCOClient.fetch(choice, options: options)
+        }
+        let verified = query.score(batch.candidate) != nil &&
+            (choice.source != .live || choice.programID != nil)
+        guard verified || manual else { throw NCOError.noMatch }
+        let fetched = batch.rows.count
+        if let previous, choice.when == nil, verified, previous.verified,
+           previous.candidate.id == choice.id, choice.source == .video {
+            let before = previous.rows.filter { options.easy || !$0.id.hasPrefix("nv:easy:") }
+            var ids = Set(batch.rows.map(\.id))
+            for row in before where batch.rows.count < options.ceiling && ids.insert(row.id).inserted {
+                batch.rows.append(row)
+            }
+            batch.rows.sort { $0.time < $1.time }
+        }
+        return NCOTrack(candidate: batch.candidate, rows: batch.rows, verified: verified,
+                        fetched: fetched, notice: batch.notice)
+    }
+
     func refresh(_ episode: NCOEpisode, source: NCOSource, selection: NCOCandidate? = nil,
-                 latest: Bool = false, rematch: Bool = false) async throws -> NCORecord {
+                 latest: Bool = false, rematch: Bool = false, options: NCOFetchOptions = .preferences,
+                 xml: Data? = nil) async throws -> NCORecord {
         try Task.checkCancellation()
         let ticket = UUID()
         pending[episode.key] = ticket
-        defer {
-            if pending[episode.key] == ticket { pending[episode.key] = nil }
-        }
+        defer { if pending[episode.key] == ticket { pending[episode.key] = nil } }
         let old = read(episode)
-        var choice: NCOCandidate
-        if let selection {
-            choice = selection
-        } else if !rematch, let stored = old?.candidate {
-            choice = stored
-            if latest { choice.when = nil }
-        } else {
-            let alias = UserDefaults.standard.string(forKey: episode.aliasKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            var title = episode.title
-            if let alias, !alias.isEmpty {
-                title = alias
-            } else if let id = episode.aniListID, id > 0 {
-                #if os(iOS)
-                if let cached = nativeTitles[id] {
-                    title = cached
-                } else if let media = try? await AniListService.shared.detail(id: id),
-                          let native = media.title.native, !native.isEmpty {
-                    nativeTitles[id] = native
-                    title = native
-                }
-                #endif
+        let target = await query(episode)
+        let reuse = !rematch && old?.legacy == false
+        do {
+            var choice: NCOCandidate
+            if let selection { choice = selection }
+            else if reuse, let stored = old?.candidate, stored.source != .broadcast {
+                choice = stored
+                if latest { choice.when = nil }
+            } else {
+                choice = try await automatic(target, source: source)
             }
-            choice = try await NCOClient.automatic(title, episode: episode.number, source: source)
+            try Task.checkCancellation()
+            var tracks = reuse ? old?.tracks ?? [] : []
+            let previous = tracks.first { $0.candidate.source == choice.source }
+            var primary = try await track(choice, query: target, options: options,
+                                          manual: selection != nil || (reuse && previous?.verified == false),
+                                          previous: previous, xml: xml)
+            if options.mix && primary.verified {
+                // Only mix previously verified tracks that still match the current series/episode.
+                tracks = tracks.filter {
+                    $0.verified && $0.candidate.source != choice.source && target.score($0.candidate) != nil
+                }
+                if choice.source == .video, !tracks.contains(where: { $0.candidate.source == .nicolog }) {
+                    do {
+                        let file = try await automatic(target, source: .nicolog)
+                        let archive = try await track(file, query: target, options: options, manual: false, previous: nil, xml: nil)
+                        tracks.append(archive)
+                    } catch {
+                        try Task.checkCancellation()
+                        primary.notice = [primary.notice, "nicolog の一致・取得なし"].compactMap { $0 }.joined(separator: " / ")
+                    }
+                }
+            } else {
+                if options.mix, !tracks.isEmpty, !primary.verified { throw NCOError.noMatch }
+                tracks = []
+            }
+            tracks.insert(primary, at: 0)
+            // Keep the video as the primary refresh target after adding archives.
+            if let i = tracks.firstIndex(where: { $0.candidate.source == .video }), i > 0 {
+                tracks.insert(tracks.remove(at: i), at: 0)
+            }
+            try Task.checkCancellation()
+            guard pending[episode.key] == ticket else { throw NCOError.superseded }
+            let record = NCORecord(tracks: NCORecord.combine(tracks, limit: options.ceiling))
+            try save(record, for: episode)
+            suggestions[episode.key] = nil
+            messages[episode.key] = nil
+            return record
+        } catch {
+            if pending[episode.key] == ticket && !Task.isCancelled {
+                if suggestions.count >= 12 { suggestions.removeAll() }
+                if messages.count >= 100 { messages.removeAll() }
+                messages[episode.key] = error.localizedDescription
+                if case NCOError.ambiguous(let items) = error { suggestions[episode.key] = Array(items.prefix(20)) }
+            }
+            throw error
         }
-        let rows = try await NCOClient.fetch(choice)
-        try Task.checkCancellation()
-        guard pending[episode.key] == ticket else { throw NCOError.superseded }
-        // Merge only snapshots of the same movie. A historical query must exclude newer posts.
-        let merge = choice.source == .video && choice.when == nil && old?.candidate.id == choice.id
-        let combined = merge ? NCOComment.normalized(rows + (old?.comments ?? [])) : rows
-        let record = NCORecord(candidate: choice, saved: Date(), comments: combined)
-        try save(record, for: episode)
-        return record
     }
-
-    private var nativeTitles: [Int: String] = [:]
 
     func save(_ record: NCORecord, for episode: NCOEpisode) throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -117,11 +275,12 @@ actor NCOStore {
 
 #if os(iOS)
 extension NCOEpisode {
-    init(_ context: PlayerContext) {
-        self.init(title: context.mediaTitle, number: context.episodeNumber, aniListID: context.aniListID)
+    init(_ context: PlayerContext, duration: Double = 0) {
+        self.init(title: context.mediaTitle, number: context.episodeNumber, aniListID: context.aniListID,
+                  subtitle: context.episodeTitle, duration: duration.isFinite && duration > 0 && duration < 86400 ? Int(duration.rounded()) : nil)
     }
     init(_ item: DownloadItem) {
-        self.init(title: item.mediaTitle, number: item.episodeNumber, aniListID: item.aniListID)
+        self.init(title: item.mediaTitle, number: item.episodeNumber, aniListID: item.aniListID, subtitle: item.episodeTitle)
     }
 }
 
