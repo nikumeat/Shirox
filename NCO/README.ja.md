@@ -14,7 +14,7 @@ Shirox の iPhone・iPad 用プレイヤーにコメントを重ねる非公式�
 
 ## 再ビルド
 
-- ワークフローは `.github/workflows/ncoverlay.yml` です。macos-26 で Swift テストと既存の `buildipa.sh` を実行し、IPA の ZIP 整合性とライセンスファイルを検査します。Release 作成や apps.json 更新は行いません。
+- ワークフローは `.github/workflows/ncoverlay.yml` です。macos-26-intel で Swift テストと既存の `buildipa.sh` を実行し、IPA の ZIP 整合性とライセンスファイルを検査します。Release 作成や apps.json 更新は行いません。
 - このフォークでは `ncoverlay` への push で起動します。コードを変えずに再ビルドする場合は対象の成功実行を開いて **Re-run all jobs** を選びます。再実行には書き込み権限が必要です。
 - `workflow_dispatch` も定義しています。GitHub の **Run workflow** ボタンにはワークフローが既定ブランチにも存在する必要があります。専用ブランチだけに入れた状態では表示されない場合があります。専用ブランチを既定として運用する自分のリポジトリでは **Actions → NCOverlay unsigned IPA → Run workflow** から対象ブランチを選びます。元の nightly は main への push で公開リリースを作るため、単純に main にマージしないでください。
 - ローカルで Swift が使える環境ならルートから `bash NCO/test.sh`、公開 API を含める場合は `bash NCO/test.sh live` を実行します。後者はサービスや番組の公開状況によって変動します。
