@@ -76,6 +76,8 @@ struct Tests {
         let mix = NCORecord.combine([primary, archive], limit: 10)
         precondition(mix.flatMap(\.rows).count == 3)
         precondition(NCORecord.combine([primary, archive], limit: 2).flatMap(\.rows).count == 2)
+        let sample = [rows[0], sameText, rows[1]].sampling(2)
+        precondition(sample == rows && rows.sampling(0).isEmpty)
         var unchecked = archive
         unchecked.verified = false
         precondition(NCORecord.combine([primary, unchecked], limit: 10).count == 1)

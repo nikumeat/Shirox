@@ -23,6 +23,16 @@ struct NCOComment: Codable, Equatable {
     }
 }
 
+extension Array where Element == NCOComment {
+    // Sample the ordered posts rather than truncate the second half of a full archive.
+    func sampling(_ limit: Int) -> Self {
+        guard limit > 0 else { return [] }
+        guard count > limit else { return self }
+        if limit == 1 { return [self[0]] }
+        return (0..<limit).map { self[$0 * (count - 1) / (limit - 1)] }
+    }
+}
+
 enum NCOSource: String, Codable, CaseIterable {
     case video = "ニコニコ動画"
     case nicolog = "nicolog"
@@ -41,7 +51,6 @@ struct NCOCandidate: Identifiable, Codable, Equatable {
     var when: Int?
     var channelID: Int?
     var genre: String?
-    var tags: String?
     var programID: String?
     var resultID: String { programID ?? id }
 
@@ -88,6 +97,7 @@ struct NCOFetch {
     var candidate: NCOCandidate
     var rows: [NCOComment]
     var notice: String?
+    var received: Int?
 }
 
 private actor NCOPacer {
@@ -162,7 +172,7 @@ enum NCOClient {
         if isVideoID(id) { return [NCOCandidate(id: id, title: id)] }
         try await NCOPacer.shared.wait()
         var query = [
-            "q": term, "targets": "title", "fields": "contentId,title,channelId,lengthSeconds,commentCounter,genre,tags",
+            "q": term, "targets": "title", "fields": "contentId,title,channelId,lengthSeconds,commentCounter,genre",
             "filters[commentCounter][gt]": "0", "_sort": "-commentCounter", "_limit": "100", "_context": "Shirox"
         ]
         if official {
@@ -175,8 +185,7 @@ enum NCOClient {
             guard let title = row["title"] as? String, let id = row["contentId"] as? String else { return nil }
             return NCOCandidate(id: id, title: title, channel: row["channelId"] is Int,
                                 seconds: row["lengthSeconds"] as? Int ?? 0, count: row["commentCounter"] as? Int ?? 0,
-                                channelID: row["channelId"] as? Int, genre: row["genre"] as? String,
-                                tags: row["tags"] as? String)
+                                channelID: row["channelId"] as? Int, genre: row["genre"] as? String)
         }
     }
 
@@ -219,8 +228,8 @@ enum NCOClient {
         }
         let normalized = NCOComment.normalized(rows)
         guard !normalized.isEmpty else { throw NCOError.empty }
-        return NCOFetch(candidate: candidate, rows: Array(normalized.prefix(options.ceiling)),
-                        notice: normalized.count > options.ceiling ? "取得上限に到達" : nil)
+        return NCOFetch(candidate: candidate, rows: normalized.sampling(options.ceiling),
+                        notice: normalized.count > options.ceiling ? "取得上限に到達" : nil, received: normalized.count)
     }
 
     static func watch(_ body: Data, easy: Bool = false) throws -> Object {
@@ -291,10 +300,11 @@ enum NCOClient {
             guard let threads = (try json(page)["data"] as? Object)?["threads"] as? [Object] else { throw NCOError.invalid }
             let added = NCOComment.normalized(parseRows(threads)).filter { seen.insert($0.id).inserted }
             if added.isEmpty { break }
+            result.received = (result.received ?? 0) + added.count
             // Distribute a small requested sample over the entire video, never just its first minutes.
             let remaining = options.ceiling - result.rows.count
             if remaining < added.count {
-                result.rows += (0..<remaining).map { added[$0 * added.count / remaining] }
+                result.rows += added.sampling(remaining)
             } else {
                 result.rows += added
             }

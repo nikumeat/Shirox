@@ -1,4 +1,8 @@
 import Foundation
+#if os(iOS)
+import AVFoundation
+import CoreMedia
+#endif
 #if canImport(CryptoKit)
 import CryptoKit
 #endif
@@ -97,9 +101,7 @@ struct NCORecord: Codable {
                 $0 + min($1.rows.count, limit / eligible.count)
             })
             let unique = track.rows.filter { !seen.contains($0.id) }
-            if unique.count > quota {
-                copy.rows = (0..<quota).map { unique[$0 * unique.count / quota] }
-            } else { copy.rows = unique }
+            copy.rows = unique.sampling(quota)
             seen.formUnion(copy.rows.map(\.id))
             remaining -= copy.rows.count
             tracks.append(copy)
@@ -137,6 +139,8 @@ actor NCOStore {
 
     func remove(_ episode: NCOEpisode) throws {
         pending[episode.key] = nil
+        suggestions[episode.key] = nil
+        messages[episode.key] = nil
         let url = file(episode)
         if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
     }
@@ -179,14 +183,14 @@ actor NCOStore {
         if let xml, choice.source == .broadcast {
             let rows = NCOComment.normalized(try NCOXML.parse(xml))
             guard !rows.isEmpty else { throw NCOError.empty }
-            batch = NCOFetch(candidate: choice, rows: Array(rows.prefix(options.ceiling)))
+            batch = NCOFetch(candidate: choice, rows: rows.sampling(options.ceiling), received: rows.count)
         } else {
             batch = try await NCOClient.fetch(choice, options: options)
         }
         let verified = query.score(batch.candidate) != nil &&
             (choice.source != .live || choice.programID != nil)
         guard verified || manual else { throw NCOError.noMatch }
-        let fetched = batch.rows.count
+        let fetched = batch.received ?? batch.rows.count
         if let previous, choice.when == nil, verified, previous.verified,
            previous.candidate.id == choice.id, choice.source == .video {
             let before = previous.rows.filter { options.easy || !$0.id.hasPrefix("nv:easy:") }
@@ -286,15 +290,28 @@ extension NCOEpisode {
 
 @MainActor
 enum NCODownloads {
+    static func measured(_ episode: NCOEpisode) async -> NCOEpisode {
+        var result = episode
+        if let item = DownloadManager.shared.items.first(where: {
+            $0.state == .completed && !$0.isHLS && NCOEpisode($0).key == episode.key
+        }), let url = DownloadManager.shared.fileURL(for: item),
+           let length = try? await AVURLAsset(url: url).load(.duration),
+           length.seconds.isFinite, length.seconds > 0, length.seconds < 86400 {
+            result.duration = Int(length.seconds.rounded())
+        }
+        return result
+    }
+
     static func completed(_ item: DownloadItem) {
         let prefs = UserDefaults.standard
         guard prefs.object(forKey: "nco.auto") as? Bool ?? true else { return }
         let episode = NCOEpisode(item)
         let source = NCOSource(rawValue: prefs.string(forKey: "nco.source") ?? "") ?? .video
         Task {
+            let measuredEpisode = await measured(episode)
             guard await NCOStore.shared.read(episode) == nil,
                   DownloadManager.shared.items.contains(where: { $0.id == item.id }) else { return }
-            _ = try? await NCOStore.shared.refresh(episode, source: source)
+            _ = try? await NCOStore.shared.refresh(measuredEpisode, source: source)
         }
     }
 

@@ -368,7 +368,9 @@ private struct NCOEpisodeControls: View {
         Task {
             defer { busy = false }
             do {
-                let record = try await NCOStore.shared.refresh(episode, source: source, selection: candidate,
+                var target = episode
+                if episode.duration == nil { target = await NCODownloads.measured(episode) }
+                let record = try await NCOStore.shared.refresh(target, source: source, selection: candidate,
                                                                latest: latest, rematch: rematch, xml: xml)
                 message = "\(record.count) 件を保存しました"
                 results = []
@@ -448,7 +450,8 @@ private struct NCODownloadList: View {
                 guard manager.items.contains(where: { NCOEpisode($0).key == ep.key }) else { continue }
                 status = "\(index + 1) / \(list.count) ・ \(ep.title) 第\(ep.number)話"
                 do {
-                    _ = try await NCOStore.shared.refresh(ep, source: source, latest: true, rematch: rematch)
+                    let target = await NCODownloads.measured(ep)
+                    _ = try await NCOStore.shared.refresh(target, source: source, latest: true, rematch: rematch)
                     success += 1
                 } catch {
                     if !Task.isCancelled { failures.append("\(ep.title) 第\(ep.number)話 ・ \(error.localizedDescription)") }
