@@ -145,7 +145,7 @@ extension NCOQuery {
               score(primary) != nil, candidate.channelID == primary.channelID || candidate.channelID == 2632720,
               abs(primary.seconds - candidate.seconds) <= 5 else { return false }
         var other = candidate
-        if editions && primary.channelID == candidate.channelID { other.title = Self.edition(other.title) }
+        if editions { other.title = Self.edition(other.title) }
         guard score(other) != nil else { return false }
         func parts(_ title: String) -> (String, Int, String)? {
             let text = title.precomposedStringWithCompatibilityMapping.lowercased()

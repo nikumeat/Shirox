@@ -300,8 +300,14 @@ actor NCOStore {
                     reports.append("dアニメ連携 ・ " + error.localizedDescription)
                 }
                 do {
-                    let matches = try await NCOClient.search(target.title, source: .video)
-                    videos += matches.filter { target.companion($0, of: base, editions: options.editions) }
+                    // Series-only popularity results can omit the less-viewed simulcasts.
+                    // Look for the episode first, then fall back to the series title.
+                    for term in target.searches {
+                        let matches = try await NCOClient.search(term, source: .video, official: true)
+                        let valid = matches.filter { target.companion($0, of: base, editions: options.editions) }
+                        videos += valid
+                        if !valid.isEmpty { break }
+                    }
                 } catch {
                     try Task.checkCancellation()
                     reports.append("別配信版の検索 ・ " + error.localizedDescription)

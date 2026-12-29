@@ -116,7 +116,7 @@ private struct NCOAmountControls: View {
             Toggle("かんたんコメント", isOn: $easy).switchTint()
             Toggle("同じ話のコメントを合成", isOn: $mix).switchTint()
             if mix {
-                Toggle("同じ公式チャンネルの再放送も含める", isOn: $editions).switchTint()
+                Toggle("公式の再放送・リミックス版も含める", isOn: $editions).switchTint()
                 if editions { Text("リミックス版では声優や場面のタイミングが異なる場合があります。").font(.caption) }
             }
         } footer: {

@@ -27,6 +27,7 @@ import Foundation
                 precondition(ids.count == rows.count && ids.count == reopened?.count)
                 precondition(prior.isSubset(of: ids) && ids.subtracting(prior).count == record.added)
                 precondition(!record.tracks.contains { $0.candidate.id == "sm33015025" })
+                print("without easy", record.timeline(episode, easy: false).count)
                 print("stored", ids.count, "added", record.added, "before end", rows.filter { $0.time < 1422 }.count)
                 prior = ids
             }

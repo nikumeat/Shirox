@@ -91,7 +91,11 @@ struct Tests {
         precondition(pop.companion(linked, of: official, editions: false))
         precondition(!pop.companion(remix, of: official, editions: false))
         precondition(pop.companion(remix, of: official, editions: true))
-        precondition(pop.choose([remix]) == nil)
+        let alternate = NCOCandidate(id: "so39443710", title: "ポプテピピック 再放送(リミックス版)　#1　出会い",
+                                     channel: true, seconds: 1420, channelID: 2632720, genre: "アニメ")
+        precondition(!pop.companion(alternate, of: official, editions: false))
+        precondition(pop.companion(alternate, of: official, editions: true))
+        precondition(pop.choose([remix, alternate]) == nil)
         precondition(!pop.companion(reaction, of: official, editions: true))
         var invalid = linked
         invalid.seconds -= 5
