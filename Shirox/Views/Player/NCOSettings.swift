@@ -100,9 +100,10 @@ struct NCOSettings: View {
 }
 
 private struct NCOAmountControls: View {
-    @AppStorage("nco.amount") private var amount = 10000
+    @AppStorage("nco.amount") private var amount = 30000
     @AppStorage("nco.easy") private var easy = true
-    @AppStorage("nco.mix") private var mix = false
+    @AppStorage("nco.mix") private var mix = true
+    @AppStorage("nco.editions") private var editions = false
 
     var body: some View {
         Section {
@@ -114,8 +115,12 @@ private struct NCOAmountControls: View {
             }
             Toggle("かんたんコメント", isOn: $easy).switchTint()
             Toggle("同じ話のコメントを合成", isOn: $mix).switchTint()
+            if mix {
+                Toggle("同じ公式チャンネルの再放送も含める", isOn: $editions).switchTint()
+                if editions { Text("リミックス版では声優や場面のタイミングが異なる場合があります。").font(.caption) }
+            }
         } footer: {
-            Text("変更後は再取得してください。合成時は動画と同じ話のニコ生上映会をnicologでも検索します。番組表の実況とニコ生XMLは手動で追加できます。権限・通信・メモリの制限で上限未満になる場合があります。全件でも端末保護のため最大20万件です。")
+            Text("変更後は再取得してください。合成時は同じ話の別配信版とnicologの単話上映会も検索します。更新は保存分を残し、上限まで差分を追加します。番組表の実況とニコ生XMLは手動で追加できます。権限・通信・メモリの制限で上限未満になる場合があります。全件でも端末保護のため最大20万件です。")
         }
     }
 }
@@ -168,16 +173,26 @@ private struct NCOTrackInfo: View {
 
     init(_ track: NCOTrack, episode: NCOEpisode) {
         self.track = track
-        _shift = AppStorage(wrappedValue: 0, track.offsetKey(episode))
+        let legacyKey = "nco.offset." + episode.key + "." + track.candidate.source.rawValue
+        let initial = UserDefaults.standard.integer(forKey: legacyKey)
+        _shift = AppStorage(wrappedValue: initial, track.offsetKey(episode))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(track.candidate.title).font(.subheadline)
-            Text("\(track.id) ・ \(track.candidate.id)").font(.caption).textSelection(.enabled)
-            Text("取得 \(track.fetched) 件 ・ 保存 \(track.rows.count) 件").font(.caption)
+            Text("\(track.candidate.source.rawValue) ・ \(track.candidate.id)").font(.caption).textSelection(.enabled)
+            if let added = track.added {
+                Text("今回取得 \(track.fetched) 件 ・ 新規 \(added) 件 ・ 累計保存 \(track.rows.count) 件").font(.caption)
+            } else {
+                Text("前回取得 \(track.fetched) 件 ・ 保存 \(track.rows.count) 件").font(.caption)
+            }
+            if track.inactive == true { Text("保存のみ ・ 合成オフ").font(.caption) }
             if track.candidate.source == .video {
-                Text("うち、かんたん \(track.rows.filter { $0.id.hasPrefix("nv:easy:") }.count) 件").font(.caption)
+                if track.candidate.count > 0 {
+                    Text("動画側のコメント総数 \(track.candidate.count) 件").font(.caption)
+                }
+                Text("保存分のうち、かんたん \(track.rows.filter { $0.id.hasPrefix("nv:easy:") }.count) 件").font(.caption)
             }
             if !track.verified { Text("自動照合なし ・ 合成対象外").font(.caption) }
             if let notice = track.notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
@@ -200,6 +215,7 @@ private struct NCOEpisodeControls: View {
     @State private var message = ""
     @State private var saved = ""
     @State private var tracks: [NCOTrack] = []
+    @State private var reports: [String] = []
     @State private var importing = false
     @State private var busy = false
     @State private var historical = false
@@ -229,6 +245,9 @@ private struct NCOEpisodeControls: View {
         Section("保存と検索") {
             if !saved.isEmpty { Text(saved).font(.footnote) }
             ForEach(tracks) { track in NCOTrackInfo(track, episode: episode) }
+            ForEach(reports.indices, id: \.self) { i in
+                Text(reports[i]).font(.caption).foregroundStyle(.secondary)
+            }
             if busy { ProgressView() }
             if !message.isEmpty { Text(message).font(.footnote).foregroundStyle(.secondary) }
             Group {
@@ -251,9 +270,10 @@ private struct NCOEpisodeControls: View {
             if let record = await NCOStore.shared.read(episode) {
                 let size = await NCOStore.shared.bytes(episode)
                 tracks = record.tracks
+                reports = record.reports
                 let note = record.legacy ? "旧版の保存分 ・ 再照合が必要です" : "重複除去後の保存件数"
                 saved = "\(note) ・ \(record.count) 件 ・ " + ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
-            } else { saved = ""; tracks = [] }
+            } else { saved = ""; tracks = []; reports = [] }
             let status = await NCOStore.shared.status(episode)
             if !status.0.isEmpty { message = status.0; results = status.1 }
         }
@@ -372,11 +392,11 @@ private struct NCOEpisodeControls: View {
                 if episode.duration == nil { target = await NCODownloads.measured(episode) }
                 let record = try await NCOStore.shared.refresh(target, source: source, selection: candidate,
                                                                latest: latest, rematch: rematch, xml: xml)
-                message = "\(record.count) 件を保存しました"
+                message = "新規 \(record.added) 件 ・ 累計 \(record.count) 件を保存しました"
                 results = []
                 revision += 1
             } catch {
-                message = error.localizedDescription
+                message = (candidate?.source ?? source).rawValue + " ・ " + error.localizedDescription
                 if case NCOError.ambiguous(let choices) = error { results = choices }
             }
         }

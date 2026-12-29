@@ -52,6 +52,9 @@ struct NCOCandidate: Identifiable, Codable, Equatable {
     var channelID: Int?
     var genre: String?
     var programID: String?
+    var trackID: String {
+        source.rawValue + "|" + id + (start.map { "|\($0)" } ?? "")
+    }
     var resultID: String { programID ?? id }
 
     static func fold(_ s: String) -> String {
@@ -80,16 +83,18 @@ enum NCOError: LocalizedError {
 }
 
 struct NCOFetchOptions {
-    var limit: Int = 10000
+    var limit: Int = 30000
     var easy = true
     var mix = false
+    var editions = false
     var requested: Int { limit > 0 ? limit : Int.max }
     var ceiling: Int { min(requested, 200000) }
     static var preferences: Self {
         let prefs = UserDefaults.standard
-        return Self(limit: prefs.object(forKey: "nco.amount") as? Int ?? 10000,
+        return Self(limit: prefs.object(forKey: "nco.amount") as? Int ?? 30000,
                     easy: prefs.object(forKey: "nco.easy") as? Bool ?? true,
-                    mix: prefs.bool(forKey: "nco.mix"))
+                    mix: prefs.object(forKey: "nco.mix") as? Bool ?? true,
+                    editions: prefs.bool(forKey: "nco.editions"))
     }
 }
 
@@ -103,6 +108,24 @@ struct NCOFetch {
 private actor NCOPacer {
     static let shared = NCOPacer()
     private var next = Date.distantPast
+    private var blocked: [String: Date] = [:]
+    func check(_ host: String) throws {
+        if let until = blocked[host], until > Date() {
+            throw NCOError.service("HTTP 429 アクセス制限中。時間をおいてください")
+        }
+    }
+
+    func throttle(_ host: String, retry: String?) {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss z"
+        let seconds = retry.flatMap(Double.init) ?? retry.flatMap { formatter.date(from: $0)?.timeIntervalSinceNow } ?? 60
+        blocked[host] = Date().addingTimeInterval(max(60, seconds))
+    }
+
+    private(set) var historyDenied = false
+    func denyHistory() { historyDenied = true }
+
     func wait() async throws {
         let slot = max(next, Date())
         next = slot.addingTimeInterval(1)
@@ -116,6 +139,8 @@ enum NCOClient {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
         config.timeoutIntervalForRequest = 16
         config.timeoutIntervalForResource = 40
         config.httpMaximumConnectionsPerHost = 3
@@ -130,7 +155,8 @@ enum NCOClient {
             parts.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
             parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         }
-        guard let url = parts.url else { throw NCOError.invalid }
+        guard let url = parts.url, let host = parts.host else { throw NCOError.invalid }
+        try await NCOPacer.shared.check(host)
         var request = URLRequest(url: url)
         request.setValue("ja-JP,ja;q=0.9", forHTTPHeaderField: "Accept-Language")
         request.setValue("Shirox-NCOverlay/1.0", forHTTPHeaderField: "X-User-Agent")
@@ -139,26 +165,46 @@ enum NCOClient {
             request.httpBody = try JSONSerialization.data(withJSONObject: post)
             request.setValue(threads ? "text/plain;charset=UTF-8" : "application/json", forHTTPHeaderField: "Content-Type")
         }
+        if parts.host == "public-api.ch.nicovideo.jp" {
+            request.setValue("6", forHTTPHeaderField: "X-Frontend-Id")
+        }
         if threads {
             request.setValue("6", forHTTPHeaderField: "X-Frontend-Id")
             request.setValue("0", forHTTPHeaderField: "X-Frontend-Version")
             request.setValue("others", forHTTPHeaderField: "X-Client-Os-Type")
         }
-        let (body, response) = try await session.data(for: request)
+        let body: Data, response: URLResponse
+        do {
+            (body, response) = try await session.data(for: request)
+        } catch {
+            try Task.checkCancellation()
+            throw NCOError.service("通信失敗（\((error as NSError).code)）")
+        }
         guard let http = response as? HTTPURLResponse else { throw NCOError.invalid }
+        if http.statusCode == 429 {
+            await NCOPacer.shared.throttle(host, retry: http.value(forHTTPHeaderField: "Retry-After"))
+        }
         guard http.statusCode == 200 else {
             let meta = (try? JSONSerialization.jsonObject(with: body) as? Object)?["meta"] as? Object
-            let code = meta?["errorCode"] as? String ?? ""
+            let code = errorCode(meta)
             throw NCOError.service("HTTP \(http.statusCode) \(code)")
         }
         guard body.count <= 24 * 1024 * 1024 else { throw NCOError.service("24 MB 超") }
         return body
     }
 
+    // Only expose known error codes. Never store raw API messages or request data.
+    private static func errorCode(_ meta: Object?) -> String {
+        guard let code = meta?["errorCode"] as? String,
+              ["INVALID_TOKEN", "EXPIRED_TOKEN", "FORBIDDEN", "NOT_FOUND", "TOO_MANY_REQUESTS",
+               "INVALID_PARAMETER", "UNAUTHORIZED", "MAINTENANCE"].contains(code) else { return "" }
+        return code
+    }
+
     static func json(_ body: Data) throws -> Object {
-        guard let root = try JSONSerialization.jsonObject(with: body) as? Object else { throw NCOError.invalid }
+        guard let root = try? JSONSerialization.jsonObject(with: body) as? Object else { throw NCOError.invalid }
         if let meta = root["meta"] as? Object, let code = meta["status"] as? Int, code != 200 {
-            throw NCOError.service(meta["errorCode"] as? String ?? String(code))
+            throw NCOError.service("API \(code) \(errorCode(meta))")
         }
         return root
     }
@@ -187,6 +233,26 @@ enum NCOClient {
                                 seconds: row["lengthSeconds"] as? Int ?? 0, count: row["commentCounter"] as? Int ?? 0,
                                 channelID: row["channelId"] as? Int, genre: row["genre"] as? String)
         }
+    }
+
+    // Same link service used by @midra/nco-utils. An ID alone is insufficient:
+    // verify the watch metadata, channel, episode, subtitle and runtime before merging.
+    static func linkedVideos(_ primary: NCOCandidate) async throws -> [NCOCandidate] {
+        guard primary.channelID != 2632720 else { return [] }
+        try await NCOPacer.shared.wait()
+        let body = try await data("https://public-api.ch.nicovideo.jp/v1/user/channelVideoDAnimeLinks",
+                                  query: ["videoId": primary.id])
+        guard let items = (try json(body)["data"] as? Object)?["items"] as? [Object] else { throw NCOError.invalid }
+        return items.compactMap { item in
+            guard (item["channel"] as? Object)?["id"] as? Int == 2632720,
+                  let id = item["linkedVideoId"] as? String, isVideoID(id), id.hasPrefix("so"),
+                  id != primary.id else { return nil }
+            return NCOCandidate(id: id, title: id, channelID: 2632720)
+        }
+    }
+
+    static func screenings(_ target: NCOQuery) async throws -> [NCOCandidate] {
+        try await files(target.title, target: target).filter { target.score($0) != nil }
     }
 
     static func automatic(_ name: String, episode: Int, source: NCOSource,
@@ -266,8 +332,11 @@ enum NCOClient {
             if let video = payload["video"] as? Object {
                 guard string(video["id"]) == candidate.id else { throw NCOError.invalid }
                 info.title = video["title"] as? String ?? info.title
+                info.count = (video["count"] as? Object)?["comment"] as? Int ?? info.count
                 info.seconds = video["duration"] as? Int ?? info.seconds
             }
+            info.channel = false
+            info.channelID = nil
             if let owner = ((payload["metadata"] as? Object)?["jsonLd"] as? Object)?["owner"] as? Object {
                 info.channel = owner["type"] as? String == "channel"
                 info.channelID = info.channel ? Int(string(owner["id"]).dropFirst(2)) : nil
@@ -283,6 +352,10 @@ enum NCOClient {
             try Task.checkCancellation()
             var extra: [String: Int] = [:]
             if let cursor {
+                if !result.rows.isEmpty, await NCOPacer.shared.historyDenied {
+                    result.notice = "日時指定は未ログインで拒否済み（INVALID_TOKEN）。今回は通常取得のみ"
+                    break
+                }
                 extra = ["when": cursor, "res_from": -1000]
                 try await Task.sleep(nanoseconds: 1_100_000_000)
             }
@@ -293,6 +366,9 @@ enum NCOClient {
                 _ = try json(page)
             } catch {
                 try Task.checkCancellation()
+                if cursor != nil, case NCOError.service(let status) = error, status.contains("INVALID_TOKEN") {
+                    await NCOPacer.shared.denyHistory()
+                }
                 if result.rows.isEmpty { throw error }
                 result.notice = "過去分を停止 ・ \(error.localizedDescription)"
                 break
@@ -310,6 +386,7 @@ enum NCOClient {
             }
             if result.rows.count >= options.ceiling {
                 if options.ceiling < options.requested { result.notice = "メモリ保護のため取得を停止" }
+                else if added.count > remaining { result.notice = "取得上限に到達" }
                 break
             }
             // nco-utils paginates only the largest main thread. A missing permission, repeated
@@ -370,19 +447,25 @@ enum NCOClient {
     }
 
     private static func nicolog(_ action: String, path: String) async throws -> Object {
+        try await NCOPacer.shared.wait()
         let body = try await data("https://nicolog.oyasumi.today/api/fs/" + action, post: ["path": path])
         guard let result = try json(body)["data"] as? Object else { throw NCOError.invalid }
         return result
     }
 
-    private static func files(_ name: String) async throws -> [NCOCandidate] {
+    private static func files(_ name: String, target: NCOQuery? = nil) async throws -> [NCOCandidate] {
         let root = "/nico-live-anime"
         let list = try await nicolog("list", path: root)["content"] as? [Object] ?? []
         let term = NCOCandidate.fold(name)
-        let dirs = list.compactMap { $0["name"] as? String }.filter { NCOCandidate.fold($0).contains(term) }
+        let dirs = list.compactMap { $0["name"] as? String }.filter { dir in
+            guard let target else { return NCOCandidate.fold(dir).contains(term) }
+            let series = NCOQuery.series(dir)
+            return series.season == NCOQuery.series(target.title).season &&
+                target.variants.contains { NCOQuery.series($0).name == series.name }
+        }
         let exact = dirs.filter { NCOCandidate.fold($0) == term }
         var results: [NCOCandidate] = []
-        for dir in (exact.isEmpty ? dirs : exact).prefix(4) {
+        for dir in (target != nil || exact.isEmpty ? dirs : exact).prefix(4) {
             let path = root + "/" + dir
             let entries = try await nicolog("list", path: path)["content"] as? [Object] ?? []
             for entry in entries {

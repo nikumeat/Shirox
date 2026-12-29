@@ -75,7 +75,7 @@ struct NCOOverlay: View {
             let cached = await store.read(episode)
             guard !Task.isCancelled else { return }
             let durationConflict = cached?.tracks.contains { track in
-                guard track.verified, track.candidate.source == .video, let seconds = episode.duration else { return false }
+                guard track.inactive != true, track.verified, track.candidate.source == .video, let seconds = episode.duration else { return false }
                 return abs(track.candidate.seconds - seconds) > 15
             } ?? false
             let recheck = cached?.legacy == true || durationConflict
@@ -83,7 +83,7 @@ struct NCOOverlay: View {
             guard auto else { return }
             if let cached, !recheck {
                 guard cached.candidate.when == nil, cached.candidate.source == .video,
-                      Date().timeIntervalSince(cached.saved) >= 86400 else { return }
+                      cached.needsUpgrade || Date().timeIntervalSince(cached.saved) >= 86400 else { return }
             }
             if episode.duration == nil { try? await Task.sleep(nanoseconds: 2_000_000_000) }
             guard !Task.isCancelled else { return }

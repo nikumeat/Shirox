@@ -84,6 +84,48 @@ struct Tests {
         let legacy = #"{"candidate":{"id":"sm33015025","title":"ポプテピピック 1話 外国人の反応","channel":false,"seconds":1525,"count":749,"source":"ニコニコ動画"},"saved":1234,"comments":[]}"#
         let migrated = try JSONDecoder().decode(NCORecord.self, from: Data(legacy.utf8))
         precondition(migrated.legacy && !migrated.tracks[0].verified)
+        let linked = NCOCandidate(id: "so32535121", title: "ポプテピピック　#1　出会い", channel: true,
+                                  seconds: 1420, channelID: 2632720, genre: "アニメ")
+        let remix = NCOCandidate(id: "so39443625", title: "ポプテピピック 再放送(リミックス版)　#1「出会い」",
+                                 channel: true, seconds: 1420, channelID: 2635052, genre: "アニメ")
+        precondition(pop.companion(linked, of: official, editions: false))
+        precondition(!pop.companion(remix, of: official, editions: false))
+        precondition(pop.companion(remix, of: official, editions: true))
+        precondition(pop.choose([remix]) == nil)
+        precondition(!pop.companion(reaction, of: official, editions: true))
+        var invalid = linked
+        invalid.seconds -= 5
+        precondition(!pop.companion(invalid, of: official, editions: true))
+        invalid = linked
+        invalid.channelID = 1
+        precondition(!pop.companion(invalid, of: official, editions: true))
+        let loose = NCOQuery(title: pop.title, episode: 1)
+        invalid = linked
+        invalid.title = "ポプテピピック #01「別れ」"
+        precondition(!loose.companion(invalid, of: official, editions: true))
+        var secondVideo = archive
+        secondVideo.candidate = linked
+        precondition(primary.id != secondVideo.id && primary.offsetKey(episode) != secondVideo.offsetKey(episode))
+        var next = primary
+        next.rows = [rows[1], sameText]
+        let kept = NCORecord.accumulate([next, secondVideo], keeping: [primary], limit: 10)
+        let update = NCORecord(tracks: kept, reports: ["nicolog"])
+        precondition(update.count == 3 && update.added == 1 && Set(update.comments.map(\.id)).count == 3)
+        let decoded = try JSONDecoder().decode(NCORecord.self, from: JSONEncoder().encode(update))
+        precondition(decoded.reports == ["nicolog"] && !decoded.needsUpgrade)
+        let repeatUpdate = NCORecord.accumulate([next], keeping: kept, limit: 1)
+        precondition(repeatUpdate.count == 2 && repeatUpdate.flatMap(\.rows).count == 3)
+        precondition(repeatUpdate.allSatisfy { $0.added == 0 })
+        let limited = NCORecord.accumulate([next], keeping: [primary], limit: 2)
+        precondition(limited[0].rows == primary.rows && limited[0].added == 0)
+        secondVideo.inactive = true
+        precondition(NCORecord(tracks: [primary, secondVideo]).timeline(episode, easy: true).count == 2)
+        let v2 = NCORecord(tracks: [primary])
+        precondition(v2.needsUpgrade)
+        do {
+            _ = try NCOClient.json(Data(#"{"meta":{"status":400,"errorCode":"UNTRUSTED"}} "#.utf8))
+            fatalError("API failure accepted")
+        } catch NCOError.service(let code) { precondition(!code.contains("UNTRUSTED")) }
         print("NCOverlay tests passed")
     }
 }

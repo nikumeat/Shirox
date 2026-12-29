@@ -131,3 +131,29 @@ struct NCOQuery {
         return best.0
     }
 }
+
+extension NCOQuery {
+    // A second edition can never win primary selection. Treat the re-edited
+    // version as an explicit opt-in even for the original publisher.
+    static func edition(_ title: String) -> String {
+        title.precomposedStringWithCompatibilityMapping.replacingOccurrences(
+            of: #"再放送\s*(?:\(リミックス版\))?"#, with: "", options: .regularExpression)
+    }
+
+    func companion(_ candidate: NCOCandidate, of primary: NCOCandidate, editions: Bool) -> Bool {
+        guard primary.source == .video, candidate.source == .video, primary.id != candidate.id,
+              score(primary) != nil, candidate.channelID == primary.channelID || candidate.channelID == 2632720,
+              abs(primary.seconds - candidate.seconds) <= 5 else { return false }
+        var other = candidate
+        if editions && primary.channelID == candidate.channelID { other.title = Self.edition(other.title) }
+        guard score(other) != nil else { return false }
+        func parts(_ title: String) -> (String, Int, String)? {
+            let text = title.precomposedStringWithCompatibilityMapping.lowercased()
+            guard let (range, _) = Self.capture(Self.marker, text) else { return nil }
+            let found = Self.series(String(text[..<range.lowerBound]))
+            return (found.name, found.season, Self.normalized(String(text[range.upperBound...])))
+        }
+        guard let a = parts(primary.title), let b = parts(other.title), a == b else { return false }
+        return true
+    }
+}

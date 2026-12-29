@@ -35,7 +35,9 @@ struct NCOTrack: Codable, Identifiable {
     var verified: Bool
     var fetched: Int
     var notice: String?
-    var id: String { candidate.source.rawValue }
+    var added: Int?
+    var inactive: Bool?
+    var id: String { candidate.trackID }
     func offsetKey(_ ep: NCOEpisode) -> String { "nco.offset." + ep.key + "." + id }
 }
 
@@ -43,6 +45,9 @@ struct NCORecord: Codable {
     let saved: Date
     var tracks: [NCOTrack]
     let legacy: Bool
+    var reports: [String]
+    var needsUpgrade: Bool { tracks.first?.added == nil }
+    var added: Int { tracks.reduce(0) { $0 + ($1.added ?? 0) } }
     var candidate: NCOCandidate { tracks[0].candidate }
     var count: Int { tracks.reduce(0) { $0 + $1.rows.count } }
     var comments: [NCOComment] { tracks.flatMap(\.rows).sorted { $0.time < $1.time } }
@@ -50,8 +55,11 @@ struct NCORecord: Codable {
     func timeline(_ episode: NCOEpisode, easy: Bool) -> [NCOComment] {
         var result: [NCOComment] = []
         result.reserveCapacity(count)
-        for track in tracks {
-            let shift = Double(UserDefaults.standard.integer(forKey: track.offsetKey(episode))) / 10
+        for track in tracks where track.inactive != true {
+            let prefs = UserDefaults.standard
+            let legacyKey = "nco.offset." + episode.key + "." + track.candidate.source.rawValue
+            let correction = prefs.object(forKey: track.offsetKey(episode)) as? Int ?? prefs.integer(forKey: legacyKey)
+            let shift = Double(correction) / 10
             for row in track.rows where easy || !row.id.hasPrefix("nv:easy:") {
                 var copy = row
                 copy.time += shift
@@ -61,16 +69,18 @@ struct NCORecord: Codable {
         return result.sorted { ($0.time, $0.id) < ($1.time, $1.id) }
     }
 
-    init(tracks: [NCOTrack], saved: Date = Date()) {
+    init(tracks: [NCOTrack], saved: Date = Date(), reports: [String] = []) {
+        self.reports = reports
         self.tracks = tracks
         self.saved = saved
         legacy = false
     }
 
-    private enum CodingKeys: String, CodingKey { case tracks, saved, candidate, comments }
+    private enum CodingKeys: String, CodingKey { case tracks, saved, candidate, comments, reports }
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
+        reports = try fields.decodeIfPresent([String].self, forKey: .reports) ?? []
         saved = try fields.decode(Date.self, forKey: .saved)
         if let current = try fields.decodeIfPresent([NCOTrack].self, forKey: .tracks), !current.isEmpty {
             tracks = current
@@ -87,6 +97,43 @@ struct NCORecord: Codable {
         var fields = encoder.container(keyedBy: CodingKeys.self)
         try fields.encode(saved, forKey: .saved)
         try fields.encode(tracks, forKey: .tracks)
+        try fields.encode(reports, forKey: .reports)
+    }
+
+    // Allocate only unused space. Posts absent from a newer window stay on disk.
+    // A lower limit stops additions, never evicts an earlier verified download.
+    static func accumulate(_ updates: [NCOTrack], keeping history: [NCOTrack], limit: Int) -> [NCOTrack] {
+        var seen = Set<String>()
+        var saved: [String: [NCOComment]] = [:]
+        for track in history {
+            saved[track.id] = track.rows.filter { seen.insert($0.id).inserted }
+        }
+        var incoming = updates
+        for i in incoming.indices {
+            incoming[i].rows = updates[i].rows.filter { seen.insert($0.id).inserted }
+        }
+        let room = max(0, limit - saved.values.reduce(0) { $0 + $1.count })
+        var result = combine(incoming, limit: room)
+        for i in result.indices {
+            let n = result[i].rows.count
+            result[i].added = n
+            if n < incoming[i].rows.count {
+                result[i].notice = [result[i].notice, "保存上限。既存分を維持し未保存 \(incoming[i].rows.count - n) 件"]
+                    .compactMap { $0 }.joined(separator: " / ")
+            }
+            if let prior = saved[result[i].id] {
+                result[i].rows = (prior + result[i].rows).sorted { ($0.time, $0.id) < ($1.time, $1.id) }
+            }
+        }
+        let updated = Set(result.map(\.id))
+        for var track in history where !updated.contains(track.id) {
+            track.rows = saved[track.id] ?? []
+            track.fetched = 0
+            track.added = 0
+            track.notice = "今回の取得なし。保存済みの投稿を保持"
+            result.append(track)
+        }
+        return result
     }
 
     // A single episode-wide budget. Keep each post ID once, never collapse by text or author.
@@ -178,7 +225,7 @@ actor NCOStore {
     }
 
     private func track(_ choice: NCOCandidate, query: NCOQuery, options: NCOFetchOptions,
-                       manual: Bool, previous: NCOTrack?, xml: Data?) async throws -> NCOTrack {
+                       manual: Bool, xml: Data?) async throws -> NCOTrack {
         var batch: NCOFetch
         if let xml, choice.source == .broadcast {
             let rows = NCOComment.normalized(try NCOXML.parse(xml))
@@ -191,15 +238,6 @@ actor NCOStore {
             (choice.source != .live || choice.programID != nil)
         guard verified || manual else { throw NCOError.noMatch }
         let fetched = batch.received ?? batch.rows.count
-        if let previous, choice.when == nil, verified, previous.verified,
-           previous.candidate.id == choice.id, choice.source == .video {
-            let before = previous.rows.filter { options.easy || !$0.id.hasPrefix("nv:easy:") }
-            var ids = Set(batch.rows.map(\.id))
-            for row in before where batch.rows.count < options.ceiling && ids.insert(row.id).inserted {
-                batch.rows.append(row)
-            }
-            batch.rows.sort { $0.time < $1.time }
-        }
         return NCOTrack(candidate: batch.candidate, rows: batch.rows, verified: verified,
                         fetched: fetched, notice: batch.notice)
     }
@@ -224,38 +262,98 @@ actor NCOStore {
                 choice = try await automatic(target, source: source)
             }
             try Task.checkCancellation()
-            var tracks = reuse ? old?.tracks ?? [] : []
-            let previous = tracks.first { $0.candidate.source == choice.source }
-            var primary = try await track(choice, query: target, options: options,
+            let existing = old?.legacy == false ? old?.tracks ?? [] : []
+            let previous = existing.first { $0.id == choice.trackID }
+            let primary = try await track(choice, query: target, options: options,
                                           manual: selection != nil || (reuse && previous?.verified == false),
-                                          previous: previous, xml: xml)
-            if options.mix && primary.verified {
-                // Only mix previously verified tracks that still match the current series/episode.
-                tracks = tracks.filter {
-                    $0.verified && $0.candidate.source != choice.source && target.score($0.candidate) != nil
-                }
-                if choice.source == .video, !tracks.contains(where: { $0.candidate.source == .nicolog }) {
-                    do {
-                        let file = try await automatic(target, source: .nicolog)
-                        let archive = try await track(file, query: target, options: options, manual: false, previous: nil, xml: nil)
-                        tracks.append(archive)
-                    } catch {
-                        try Task.checkCancellation()
-                        primary.notice = [primary.notice, "nicolog の一致・取得なし"].compactMap { $0 }.joined(separator: " / ")
+                                          xml: xml)
+            var updates = [primary]
+            var reports: [String] = []
+            let canMix = options.mix && primary.verified && choice.when == nil
+            var history: [NCOTrack] = []
+            // An explicit change of primary or historical snapshot is a replacement.
+            // A fresh match of the same video can reuse its posts even after "rematch".
+            if previous?.candidate.when == choice.when {
+                if let previous { history = [previous] }
+                let addingArchive = choice.source != .video && selection != nil && canMix && old?.candidate.when == nil
+                if (old?.candidate.trackID == choice.trackID || addingArchive) && primary.verified {
+                    let base = choice.source == .video ? primary.candidate : old?.candidate
+                    for var prior in existing where prior.id != primary.id && prior.verified && prior.candidate.when == nil {
+                        if prior.candidate.source == .video, let base, prior.id != base.trackID {
+                            guard target.companion(prior.candidate, of: base, editions: true) else { continue }
+                            prior.inactive = !canMix || !target.companion(prior.candidate, of: base, editions: options.editions)
+                        } else {
+                            guard target.score(prior.candidate) != nil else { continue }
+                            prior.inactive = !canMix
+                        }
+                        history.append(prior)
                     }
                 }
-            } else {
-                if options.mix, !tracks.isEmpty, !primary.verified { throw NCOError.noMatch }
-                tracks = []
             }
-            tracks.insert(primary, at: 0)
-            // Keep the video as the primary refresh target after adding archives.
-            if let i = tracks.firstIndex(where: { $0.candidate.source == .video }), i > 0 {
-                tracks.insert(tracks.remove(at: i), at: 0)
+            if canMix && choice.source == .video {
+                let base = primary.candidate
+                var videos: [NCOCandidate] = []
+                do {
+                    videos = try await NCOClient.linkedVideos(base)
+                } catch {
+                    try Task.checkCancellation()
+                    reports.append("dアニメ連携 ・ " + error.localizedDescription)
+                }
+                do {
+                    let matches = try await NCOClient.search(target.title, source: .video)
+                    videos += matches.filter { target.companion($0, of: base, editions: options.editions) }
+                } catch {
+                    try Task.checkCancellation()
+                    reports.append("別配信版の検索 ・ " + error.localizedDescription)
+                }
+                videos += history.filter { $0.candidate.source == .video && $0.inactive != true }.map(\.candidate)
+                var seen = Set([base.trackID])
+                let companions = videos.filter { seen.insert($0.trackID).inserted }
+                if companions.isEmpty { reports.append("別配信版 ・ 同じ話の候補なし") }
+                if companions.count > 4 { reports.append("別配信版 ・ 1回の検索で最大4本まで") }
+                for video in companions.prefix(4) {
+                    try Task.checkCancellation()
+                    do {
+                        var extra = try await track(video, query: target, options: options, manual: true, xml: nil)
+                        guard extra.candidate.channelID == video.channelID,
+                              target.companion(extra.candidate, of: base, editions: options.editions) else {
+                            reports.append(video.id + " ・ 動画情報が一致しないため合成対象外")
+                            continue
+                        }
+                        extra.verified = true
+                        updates.append(extra)
+                    } catch {
+                        try Task.checkCancellation()
+                        reports.append(video.id + " ・ " + error.localizedDescription)
+                    }
+                }
+                var files: [NCOCandidate] = []
+                do {
+                    files = try await NCOClient.screenings(target)
+                    if files.isEmpty { reports.append("nicolog ・ 同じ話の単話上映会なし") }
+                } catch {
+                    try Task.checkCancellation()
+                    reports.append("nicolog ・ " + error.localizedDescription)
+                }
+                if files.count > 4 { reports.append("nicolog ・ 1回の検索で最大4件まで") }
+                for file in files.filter({ seen.insert($0.trackID).inserted }).prefix(4) {
+                    try Task.checkCancellation()
+                    do {
+                        let archive = try await track(file, query: target, options: options, manual: false, xml: nil)
+                        updates.append(archive)
+                    } catch {
+                        try Task.checkCancellation()
+                        reports.append("nicolog " + file.title + " ・ " + error.localizedDescription)
+                    }
+                }
             }
             try Task.checkCancellation()
             guard pending[episode.key] == ticket else { throw NCOError.superseded }
-            let record = NCORecord(tracks: NCORecord.combine(tracks, limit: options.ceiling))
+            var tracks = NCORecord.accumulate(updates, keeping: history, limit: options.ceiling)
+            if let i = tracks.firstIndex(where: { $0.candidate.source == .video && $0.inactive != true }), i > 0 {
+                tracks.insert(tracks.remove(at: i), at: 0)
+            }
+            let record = NCORecord(tracks: tracks, reports: reports)
             try save(record, for: episode)
             suggestions[episode.key] = nil
             messages[episode.key] = nil
@@ -264,7 +362,7 @@ actor NCOStore {
             if pending[episode.key] == ticket && !Task.isCancelled {
                 if suggestions.count >= 12 { suggestions.removeAll() }
                 if messages.count >= 100 { messages.removeAll() }
-                messages[episode.key] = error.localizedDescription
+                messages[episode.key] = (selection?.source ?? (reuse ? old?.candidate.source : nil) ?? source).rawValue + " ・ " + error.localizedDescription
                 if case NCOError.ambiguous(let items) = error { suggestions[episode.key] = Array(items.prefix(20)) }
             }
             throw error
