@@ -163,6 +163,7 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
     private var playbackRate: Float = 1
     private var request = UUID()
     private var requestedStart = false
+    private weak var inlinePlayer: AVPlayerLayer?
     private weak var detached: AVPlayerLayer?
     private var interrupted: String?
     // Prepared never calls startPictureInPicture(). Only iOS can initiate
@@ -221,7 +222,10 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
         guard prepared else { return }
         prepared = false
         isStarting = true
-        displayLayer.opacity = 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.zPosition = 1
+        CATransaction.commit()
         if !leaving { composite?.setWarm(false) }
         leaving = false
         guard enableLiveMPV() else {
@@ -257,7 +261,8 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
     }
 
     /// Picture in Picture can only be made for a layer that's in a window.
-    func attach(to host: CALayer) {
+    func attach(to host: CALayer, player: AVPlayerLayer? = nil) {
+        inlinePlayer = player
         if displayLayer.superlayer !== host {
             displayLayer.removeFromSuperlayer()
             host.addSublayer(displayLayer)
@@ -312,8 +317,13 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
         syncTimebase()
         let layer = displayLayer
         let timebase = timebase
-        layer.opacity = warming ? 0.01 : 1
+        // Keep a full-sized, opaque sample buffer layer mounted below the
+        // inline picture. A hidden/transparent layer is not a reliable source.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.zPosition = warming ? -1 : 1
         layer.isHidden = false
+        CATransaction.commit()
         if !warming, let mpv = engine as? MPVEngine {
             let input = video?.input
             let output = mpv.beginSoftwareOutput { buffer in
@@ -401,6 +411,7 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
 
     /// Ends Picture in Picture for a player that's closing, so its window doesn't stay frozen.
     func stop() {
+        native = false
         if isActive { controller?.stopPictureInPicture() }
         if isStarting || isActive || prepared { finish() }
     }
@@ -596,7 +607,7 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
             isStarting = false
             isActive = true
             if composite != nil, let av = engine as? AVPlayerEngine,
-               let host = displayLayer.superlayer as? AVPlayerLayer, host.player === av.player {
+               let host = inlinePlayer, host.player === av.player {
                 detached = host
                 host.player = nil
             }

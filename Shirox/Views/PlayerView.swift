@@ -5006,18 +5006,23 @@ struct VideoLayerView: UIViewRepresentable {
 }
 
 class PlayerLayerUIView: UIView {
-    override static var layerClass: AnyClass { AVPlayerLayer.self }
-    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    let playerLayer = AVPlayerLayer()
     var player: AVPlayer? { get { playerLayer.player } set { playerLayer.player = newValue } }
     init(player: AVPlayer) {
         super.init(frame: .zero)
         self.player = player
         playerLayer.videoGravity = .resizeAspect
-        MPVPictureInPicture.shared.attach(to:playerLayer)
+        playerLayer.backgroundColor = UIColor.black.cgColor
+        layer.addSublayer(playerLayer)
+        MPVPictureInPicture.shared.attach(to:layer,player:playerLayer)
     }
     override func layoutSubviews() {
         super.layoutSubviews()
-        MPVPictureInPicture.shared.layout(in:playerLayer,bounds:bounds)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        playerLayer.frame = bounds
+        MPVPictureInPicture.shared.layout(in:layer,bounds:bounds)
+        CATransaction.commit()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }

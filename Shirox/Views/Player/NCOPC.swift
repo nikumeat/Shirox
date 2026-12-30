@@ -232,6 +232,7 @@ final class NCOPCScene {
     private var options: NCOPCOptions?
     private let pip: Bool
     private(set) var revision = 0
+    var isPreparing: Bool { !pending.isEmpty }
     init(pip: Bool = false) { self.pip = pip }
 
     func reset() {
@@ -246,7 +247,7 @@ final class NCOPCScene {
     func parts(_ rows: [NCOComment], at t: Double, size: CGSize, style: NCOAppearance,
                resolution: Double, cap: Int, opacity: Double) -> [Part] {
         guard t.isFinite, abs(t) < 1000000, !rows.isEmpty else { return [] }
-        let scale = min(size.width/1920,size.height/1080)
+        let scale = min(Double(size.width)/1920,Double(size.height)/1080)
         let pixels = scale * resolution
         guard pixels > 0 else { return [] }
         let config = NCOPCOptions(scale:style.scale,stroke:style.stroke,keepCA:style.keepCA,
@@ -268,7 +269,7 @@ final class NCOPCScene {
             requested.insert(b)
             let token = serial
             let large = ProcessInfo.processInfo.physicalMemory >= 7_000_000_000
-            let budget = (pip ? 14 : large ? 48 : 24) * 1024 * 1024
+            let budget = (pip ? (large ? 32 : 16) : (large ? 72 : 32)) * 1024 * 1024
             pending[b] = Task { [weak self] in
                 let result = await NCOPCFrame.prepare(rows,bucket:b,options:config,pixels:pixels,budget:budget)
                 guard let self, !Task.isCancelled, token == self.serial else { return }
@@ -277,13 +278,15 @@ final class NCOPCScene {
                 self.revision += 1
             }
         }
-        let tick = floor(t * 100)
-        let ox = (size.width - scale * 1920) / 2
-        let oy = (size.height - scale * 1080) / 2
+        // Match drawCanvas at every centisecond; interpolate the path in
+        // between for ProMotion. The timeline and script use integer ticks.
+        let tick = t * 100
+        let ox = (Double(size.width) - scale * 1920) / 2
+        let oy = (Double(size.height) - scale * 1080) / 2
         var parts: [Part] = []
         for b in lo...hi {
             guard let frame = frames[b] else { continue }
-            let mask = frame.plan.mask(tick)
+            let mask = frame.plan.mask(floor(tick))
             for entry in frame.textures {
                 let s = entry.sprite
                 guard let left = s.position(tick:tick,speed:speed,mask:mask) else { continue }

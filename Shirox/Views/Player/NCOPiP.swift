@@ -67,6 +67,8 @@ final class NCOPiPVideo {
     private let style: NCOAppearance
     private let opacity: Double
     private let textures = NCOTextures()
+    static var inlineFontRatio = 1.0 / 16
+    private let inherits: Bool
     private let pc = NCOPCScene(pip:true)
     private var pcRevision = -1
     private var warming = false
@@ -113,6 +115,7 @@ final class NCOPiPVideo {
         let prefs = UserDefaults.standard
         func value<T>(_ key:String, _ fallback:T) -> T { prefs.object(forKey:"nco." + key) as? T ?? fallback }
         let inherit = value("pip.inherit",true)
+        inherits = inherit
         opacity = inherit ? value("opacity",0.9) : value("pip.opacity",0.92)
         let mode = inherit ? value("v7.placement",4) : value("pip.placement",2)
         let count = inherit ? value("limit",50) : value("pip.limit",80)
@@ -174,7 +177,7 @@ final class NCOPiPVideo {
         lastFrameTime = CACurrentMediaTime()
         lastRendered = -.infinity
         lastMedia = -.infinity
-        let ticker = Timer(timeInterval:warm ? 0.8 : 1 / Double(max(1,style.fps)),repeats:true) { [weak self] _ in
+        let ticker = Timer(timeInterval:warm ? 0.65 : 1 / Double(max(1,style.fps)),repeats:true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
         timer = ticker
@@ -320,6 +323,9 @@ final class NCOPiPVideo {
         let scale = min(1,renderWidth / w,(style.quality == 3 ? 1440.0 : 960.0) / h)
         let size = CGSize(width:max(2,floor(w * scale / 2) * 2),height:max(2,floor(h * scale / 2) * 2))
         let overlays = overlays(at:t,size:size)
+        // Never arm the automatic controller with a placeholder frame
+        // while the PC layout for this point in the episode is pending.
+        if warming && style.placement.mode == .pc && pc.isPreparing { return }
         if !newFrame && overlays.isEmpty && !hadOverlays && lastRendered.isFinite { return }
         hadOverlays = !overlays.isEmpty
         newFrame = false
@@ -381,7 +387,8 @@ final class NCOPiPVideo {
 
     private func customOverlays(at t: Double, size: CGSize) -> [NCOPiPImage] {
         let life = 5 / max(0.25,style.speed)
-        let fontSize = max(8,size.height / 16 * style.scale)
+        let fontSize: Double = inherits ? Double(size.height) * Self.inlineFontRatio * style.scale :
+            max(8, Double(size.height) / 16 * style.scale)
         let pitch = max(6,ceil(fontSize * 1.65) + style.spacing)
         let area = style.placement.area(size.height,full:style.full)
         if size != lastSize || t < last || t - last > 0.6 {

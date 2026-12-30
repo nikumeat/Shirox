@@ -345,7 +345,7 @@ private final class NCOSurface: UIView {
     }
 
     private func displayPC(_ t: Double, _ style: NCOAppearance, _ cap: Int) {
-        if floor(t*100) == floor(last*100), pcRevision == pc.revision, lastSize == viewport.bounds.size { return }
+        if t == last, pcRevision == pc.revision, lastSize == viewport.bounds.size { return }
         last = t
         lastSize = viewport.bounds.size
         let parts = pc.parts(rows,at:t,size:lastSize,style:style,resolution:pixelScale,cap:cap,opacity:1)
@@ -415,12 +415,21 @@ private final class NCOSurface: UIView {
                 aspect = ratio
             }
         }
-        let width = style.filled ? bounds.width : min(bounds.width, bounds.height * aspect)
-        let height = style.filled ? bounds.height : min(bounds.height, bounds.width / aspect)
+        var width = style.filled ? bounds.width : min(bounds.width, bounds.height * aspect)
+        var height = style.filled ? bounds.height : min(bounds.height, bounds.width / aspect)
+        if style.placement.mode == .pc {
+            // Like the 1920x1080 canvas with object-fit:contain, clip at
+            // the stage boundary even if the video is wider than 16:9.
+            let k = min(width / 1920,height / 1080)
+            width = 1920 * k
+            height = 1080 * k
+        }
         let frame = CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
         if viewport.frame != frame { viewport.frame = frame }
         let duration = 5.0 / max(0.25, style.speed)
-        let size = min(40, max(12, height / 16)) * style.scale
+        let base = min(40, max(12, height / 16))
+        if height > 0 { NCOPiPVideo.inlineFontRatio = Double(base / height) }
+        let size = base * style.scale
         let pitch = max(6, ceil(size * 1.65) + style.spacing)
         let area = style.placement.area(height,full:style.full)
         CATransaction.begin()
