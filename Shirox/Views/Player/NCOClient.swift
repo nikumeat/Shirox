@@ -88,15 +88,20 @@ struct NCOFetchOptions {
     var mix = false
     var editions = false
     var boost = false
-    var requested: Int { limit > 0 ? limit : Int.max }
+    var multiplier = 0
+    var requested: Int { multiplier == 0 && limit > 0 ? limit : Int.max }
     var ceiling: Int { min(requested, 200000) }
     static var preferences: Self {
         let prefs = UserDefaults.standard
-        return Self(limit: prefs.object(forKey: "nco.amount") as? Int ?? 30000,
+        let mode = prefs.integer(forKey:"nco.plan")
+        let preset = prefs.object(forKey:"nco.multiplier") as? Int ?? 5
+        let factor = preset == 0 ? prefs.integer(forKey:"nco.custom") : preset
+        return Self(limit: mode == 2 ? 0 : (prefs.object(forKey: "nco.amount") as? Int ?? 30000),
                     easy: prefs.object(forKey: "nco.easy") as? Bool ?? true,
                     mix: prefs.object(forKey: "nco.mix") as? Bool ?? true,
                     editions: prefs.bool(forKey: "nco.editions"),
-                    boost: prefs.bool(forKey: "nco.boost"))
+                    boost: prefs.bool(forKey: "nco.boost"),
+                    multiplier: mode == 1 ? min(10000,max(1,factor)) : 0)
     }
 }
 
@@ -135,6 +140,17 @@ actor NCOPacer {
     }
 }
 
+// Redirecting a thread-key POST must never forward its body to another host.
+private final class NCORequestDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        if task.originalRequest?.httpMethod == "POST" || request.url?.scheme != "https" {
+            completionHandler(nil)
+        } else { completionHandler(request) }
+    }
+}
+
 enum NCOClient {
     typealias Object = [String: Any]
     private static let session: URLSession = {
@@ -146,7 +162,7 @@ enum NCOClient {
         config.timeoutIntervalForRequest = 16
         config.timeoutIntervalForResource = 40
         config.httpMaximumConnectionsPerHost = 3
-        return URLSession(configuration: config)
+        return URLSession(configuration:config,delegate:NCORequestDelegate(),delegateQueue:nil)
     }()
 
     static func data(_ address: String, query: [String: String] = [:], post: Object? = nil,
@@ -320,13 +336,26 @@ enum NCOClient {
         return nv
     }
 
+    static func watchData(_ id: String, signedIn: Bool) async throws -> Data {
+        #if os(iOS)
+        if signedIn { return try await NCOAccount.shared.watch(id) }
+        #endif
+        return try await data("https://www.nicovideo.jp/watch/" + id,
+                              query:["responseType":"json","nvpcClientVersion":"1"])
+    }
+
     static func video(_ candidate: NCOCandidate, options: NCOFetchOptions) async throws -> NCOFetch {
         guard isVideoID(candidate.id) else { throw NCOError.invalid }
-        let body = try await data("https://www.nicovideo.jp/watch/" + candidate.id,
-                                  query: ["responseType": "json", "nvpcClientVersion": "1"])
+        #if os(iOS)
+        let signedIn = await NCOAccount.shared.verify()
+        let sessionID = await NCOAccount.shared.generation
+        #else
+        let signedIn = false
+        #endif
+        let body = try await watchData(candidate.id, signedIn:signedIn)
         let nv = try watch(body, easy: options.easy)
         guard let server = nv["server"] as? String, let host = URL(string: server)?.host,
-              host.hasSuffix(".nicovideo.jp"), let key = nv["threadKey"] as? String,
+              (host == "nvcomment.nicovideo.jp" || host.hasSuffix(".nvcomment.nicovideo.jp")), let key = nv["threadKey"] as? String,
               let params = nv["params"] as? Object else { throw NCOError.invalid }
         var info = candidate
         if let response = (try json(body)["data"] as? Object)?["response"] as? Object {
@@ -354,7 +383,7 @@ enum NCOClient {
             try Task.checkCancellation()
             var extra: [String: Int] = [:]
             if let cursor {
-                if !result.rows.isEmpty, await NCOPacer.shared.historyDenied {
+                if !signedIn, await NCOPacer.shared.historyDenied {
                     result.notice = "日時指定は未ログインで拒否済み（INVALID_TOKEN）。今回は通常取得のみ"
                     break
                 }
@@ -363,12 +392,15 @@ enum NCOClient {
             }
             let page: Data
             do {
+                #if os(iOS)
+                if signedIn, await NCOAccount.shared.generation != sessionID { throw CancellationError() }
+                #endif
                 page = try await data("https://\(host)/v1/threads",
                     post: ["threadKey": key, "params": requestParams, "additionals": extra], threads: true)
                 _ = try json(page)
             } catch {
                 try Task.checkCancellation()
-                if cursor != nil, case NCOError.service(let status) = error, status.contains("INVALID_TOKEN") {
+                if !signedIn, cursor != nil, case NCOError.service(let status) = error, status.contains("INVALID_TOKEN") {
                     await NCOPacer.shared.denyHistory()
                 }
                 if result.rows.isEmpty { throw error }

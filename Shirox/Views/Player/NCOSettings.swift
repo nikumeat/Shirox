@@ -1,6 +1,7 @@
 #if os(iOS)
 import Foundation
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct NCOButton: View {
@@ -52,12 +53,14 @@ struct NCOSettings: View {
             } footer: {
                 Text("再生中は吹き出しをタップして表示切替、長押しで検索・設定。自動取得は作品情報をAniListと取得元に送信します。一致しない時は「保存と検索」で候補を選択してください。")
             }
+            NCOLoginControls()
             NCOAmountControls()
             if let episode {
                 NCOBoostControls(episode: episode).id("boost-" + episode.key)
                 NCOEpisodeControls(episode: episode).id(episode.key)
             }
             NCODensity()
+            NCODisplayControls()
             Section("表示") {
                 slider("透明度", $opacity, 0.1...1)
                 slider("文字サイズ", $scale, 0.5...2)
@@ -103,6 +106,9 @@ struct NCOSettings: View {
 }
 
 private struct NCOAmountControls: View {
+    @AppStorage("nco.plan") private var plan = 0
+    @AppStorage("nco.multiplier") private var multiple = 5
+    @AppStorage("nco.custom") private var custom = 1
     @AppStorage("nco.amount") private var amount = 30000
     @AppStorage("nco.boost") private var boost = false
     @AppStorage("nco.easy") private var easy = true
@@ -112,12 +118,33 @@ private struct NCOAmountControls: View {
     var body: some View {
         Section {
             Toggle("コメント増量モード", isOn:$boost).switchTint()
-            NCOLoginControls()
-            Picker("取得上限（1話合計）", selection: $amount) {
-                ForEach([1000, 5000, 10000, 30000, 50000, 100000, 300000, 500000], id: \.self) { n in
-                    Text("\(n) 件").tag(n)
+            Picker("読み込み方法",selection:$plan) {
+                Text("件数").tag(0)
+                Text("倍率").tag(1)
+                Text("ALL").tag(2)
+            }.pickerStyle(.segmented)
+            if plan == 1 {
+                Picker("読み込み倍率",selection:$multiple) {
+                    ForEach(NCOLoadPlan.multipliers,id:\.self) { value in Text("\(value)倍").tag(value) }
+                    Text("カスタム").tag(0)
                 }
-                Text("取得可能な全件").tag(0)
+                if multiple == 0 {
+                    HStack {
+                        Text("カスタム倍率")
+                        TextField("1〜10000",value:$custom,format:.number.grouping(.never))
+                            .multilineTextAlignment(.trailing).keyboardType(.numberPad)
+                            .onChange(of:custom) { n in custom = max(1,min(10000,n)) }
+                        Text("倍")
+                    }
+                }
+                Text("PC版と同じく各スレッドの読み込みページ数を指定します。件数は動画の長さに基づく目安です。").font(.caption)
+            } else if plan == 0 {
+                Picker("取得上限（1話合計）", selection: $amount) {
+                    ForEach([1000, 5000, 10000, 30000, 50000, 100000, 300000, 500000], id: \.self) { n in
+                        Text("\(n) 件").tag(n)
+                    }
+                    Text("取得可能な全件").tag(0)
+                }
             }
             Toggle("かんたんコメント", isOn: $easy).switchTint()
             Toggle("同じ話のコメントを合成", isOn: $mix).switchTint()
@@ -127,6 +154,49 @@ private struct NCOAmountControls: View {
             }
         } footer: {
             Text("増量モードは自動取得や動画の保存時にも適用します。通常保存は最大20万件、増量分は別に保存します。上限を下げても既存の投稿は削除しません。ログイン後の視聴情報取得はニコニコの履歴に反映される場合があります。")
+        }
+    }
+}
+
+private struct NCODisplayControls: View {
+    @AppStorage("nco.quality") private var quality = 3
+    @AppStorage("nco.fps") private var fps = 0
+    @AppStorage("nco.showFPS") private var showFPS = false
+    @AppStorage("nco.font") private var font = 0
+    @AppStorage("nco.weight") private var weight = 2
+    @AppStorage("nco.outline") private var outline = 6.0
+    @AppStorage("nco.shadow") private var shadow = 0.0
+
+    var body: some View {
+        Section {
+            Picker("画質",selection:$quality) {
+                Text("省電力").tag(0)
+                Text("標準").tag(1)
+                Text("高画質").tag(2)
+                Text("最高画質（端末ネイティブ）").tag(3)
+            }
+            Picker("フレームレート",selection:$fps) {
+                Text("自動（端末の最大）").tag(0)
+                ForEach([30,60,90,120].filter { $0 <= UIScreen.main.maximumFramesPerSecond },id:\.self) { n in
+                    Text("\(n) fps").tag(n)
+                }
+            }
+            Toggle("実測FPSと表示件数",isOn:$showFPS).switchTint()
+            Picker("フォント",selection:$font) {
+                Text("システム").tag(0)
+                Text("丸ゴシック").tag(1)
+                Text("ヒラギノ角ゴ").tag(2)
+                Text("ヒラギノ明朝").tag(3)
+            }
+            Picker("太さ",selection:$weight) {
+                Text("標準").tag(0)
+                Text("太字").tag(1)
+                Text("極太").tag(2)
+            }
+            Stepper("縁取り \(Int(outline)) %",value:$outline,in:0...20,step:1)
+            Stepper("影 \(Int(shadow)) pt",value:$shadow,in:0...6,step:1)
+        } header: { Text("コメントの描画") } footer: {
+            Text("高密度でも解像度は維持します。実際のFPSは画面、電力設定や負荷により変わります。自動負荷調整は同時表示数と描画処理量を抑えます。")
         }
     }
 }

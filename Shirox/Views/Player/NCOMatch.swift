@@ -48,7 +48,9 @@ struct NCOQuery {
     }
 
     static func series(_ title: String) -> (name: String, season: Int) {
-        let text = normalized(title)
+        let name = title.precomposedStringWithCompatibilityMapping.replacingOccurrences(
+            of: #"【[Tt][Vv]放送版】\s*$"#, with: "", options:.regularExpression)
+        let text = normalized(name)
         guard let (range, season) = capture(Self.season, text), range.lowerBound > text.startIndex else { return (text, 1) }
         return (String(text[..<range.lowerBound]), season)
     }

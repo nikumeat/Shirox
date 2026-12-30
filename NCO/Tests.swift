@@ -3,6 +3,7 @@ import Foundation
 @main
 struct Tests {
     static func main() async throws {
+        testV5Policies()
         let name = "テスト！"
         for title in ["テスト! 第０１話", "テスト！ #1", "テスト！ 1話（29話）上映会.xml"] {
             precondition(NCOCandidate(id: "", title: title).matches(title: name, episode: 1))
@@ -156,6 +157,8 @@ struct Tests {
                 for post in historyPage.posts { try emit(post) }
             }
             let resume = try NCOArchive(dbURL).cursor("123")
+            let completed = try NCOArchive(dbURL).pages("123")
+            precondition(completed == (quota == 1 ? 0 : 1))
             precondition(n == 1 && resume == (quota == 1 ? 1800000000 : historyPage.next))
         }
         let exported = dir.appendingPathComponent("comments.json")
@@ -169,5 +172,62 @@ struct Tests {
         let (_, simple) = try dest.loadJSON(Data(plain.utf8),source:"JSON",excluding:[])
         precondition(simple == 1)
         print("NCOverlay tests passed")
+    }
+}
+
+private func testV5Policies() {
+    for host in ["appleid.apple.com","idmsa.apple.com","account.apple.com","account.nicovideo.jp"] {
+        let url = URL(string:"https://" + host + "/auth")
+        precondition(NCOLoginPolicy.allows(url,interactive:true))
+        precondition(!NCOLoginPolicy.allows(url,interactive:false))
+    }
+    precondition(NCOLoginPolicy.allows(URL(string:"https://www.nicovideo.jp/"),interactive:false))
+    for value in ["http://appleid.apple.com","https://appleid.apple.com.example.org",
+                  "https://www.nicovideo.jp:9443","https://example.org@account.nicovideo.jp",
+                  "file:///tmp","javascript:void(0)","https://other.apple.com"] {
+        precondition(!NCOLoginPolicy.allows(URL(string:value),interactive:true))
+    }
+    let q = NCOQuery(title:"生徒会にも穴はある！",episode:12,subtitle:"おかえり！",duration:1420)
+    let first = NCOCandidate(id:"so47212523",title:"生徒会にも穴はある！ 第12話「おかえり！」",
+        channel:true,seconds:1420,channelID:2650267,genre:"アニメ")
+    var tv = NCOCandidate(id:"so47212706",title:"生徒会にも穴はある！【TV放送版】　第12話　「おかえり！」",
+        channel:true,seconds:1420,channelID:2632720,genre:"アニメ")
+    precondition(q.choose([tv,first])?.id == first.id)
+    precondition(q.companion(tv,of:first,editions:false))
+    tv.seconds = 1426
+    precondition(!q.companion(tv,of:first,editions:false))
+    tv.seconds = 1420
+    tv.title += " 外国人の反応"
+    precondition(!q.companion(tv,of:first,editions:true))
+    precondition([59,60,299,300,599,600,1420].map { NCOLoadPlan.unit(seconds:$0) } == [100,250,250,500,500,1000,1000])
+    for n in NCOLoadPlan.multipliers + [37] {
+        precondition(NCOLoadPlan.estimate(seconds:[1420,1420],multiplier:n) == 2000*n)
+        precondition(NCOFetchOptions(limit:1000,multiplier:n).requested == Int.max)
+    }
+    let progress = NCOProgress(total:18000,target:10000,normal:4000,multiplier:5,videoTotal:5000)
+    precondition(progress.achieved == 1.25 && progress.percent == 50)
+    precondition(NCOProgress().achieved == nil && NCOProgress().percent == nil)
+    precondition(NCODisplayPolicy.fps(0,maximum:120) == 120)
+    precondition(NCODisplayPolicy.fps(90,maximum:120) == 90)
+    precondition(NCODisplayPolicy.fps(120,maximum:60) == 60)
+    precondition(NCODisplayPolicy.scale(3,display:2,native:3) == 3)
+    precondition(NCODisplayPolicy.scale(2,display:3,native:2.6) == 3)
+    var clock = NCOPlaybackClock()
+    var last = -1.0
+    for i in 0...240 {
+        let now = Double(i)/120
+        let t = clock.sample(media:Double(i/5)/24,now:now,rate:1,playing:true)
+        precondition(t > last && abs(t-now) < 0.01)
+        last = t
+    }
+    precondition(clock.sample(media:2,now:2.02,rate:0,playing:false) == 2)
+    precondition(clock.sample(media:2,now:5,rate:0,playing:false) == 2)
+    precondition(clock.sample(media:2,now:5.1,rate:2,playing:true) == 2)
+    precondition(abs(clock.sample(media:2,now:5.12,rate:2,playing:true) - 2.04) < 0.0001)
+    precondition(clock.sample(media:76,now:5.15,rate:2,playing:true) == 76 && clock.jumped)
+    precondition(clock.sample(media:3,now:5.16,rate:2,playing:true) == 3 && clock.jumped)
+    for i in 1...120 {
+        let t = clock.sample(media:3,now:5.16+Double(i)/120,rate:2,playing:true)
+        precondition(t <= 3.51)
     }
 }

@@ -13,6 +13,13 @@ private struct NCOAppearance: Equatable {
     let full: Bool
     let spacing: Double
     let adaptive: Bool
+    let quality: Int
+    let fps: Int
+    let showFPS: Bool
+    let font: Int
+    let weight: Int
+    let outline: Double
+    let shadow: Double
 }
 
 struct NCOOverlay: View {
@@ -29,6 +36,14 @@ struct NCOOverlay: View {
     @AppStorage("nco.overlap") private var overlap = false
     @AppStorage("nco.full") private var full = false
     @AppStorage("nco.spacing") private var spacing = 3.0
+    @AppStorage("nco.quality") private var quality = 3
+    @AppStorage("nco.fps") private var fps = 0
+    @AppStorage("nco.showFPS") private var showFPS = false
+    @AppStorage("nco.font") private var font = 0
+    @AppStorage("nco.weight") private var weight = 2
+    @AppStorage("nco.outline") private var outline = 6.0
+    @AppStorage("nco.shadow") private var shadow = 0.0
+
     @AppStorage("nco.adaptive") private var adaptive = true
     @AppStorage("nco.easy") private var easy = true
     @AppStorage("nco.words") private var words = ""
@@ -45,6 +60,8 @@ struct NCOOverlay: View {
 
     init(episode: NCOEpisode, engine: any PlaybackEngine, filled: Bool) {
         self.episode = episode
+        if self.engine !== engine { clock = NCOPlaybackClock() }
+        if self.style != style { glyphs.removeAllObjects() }
         self.engine = engine
         self.filled = filled
         _delay = AppStorage(wrappedValue: 0, episode.delayKey)
@@ -58,11 +75,13 @@ struct NCOOverlay: View {
                     .font(.caption).foregroundStyle(.white).padding(8).background(.black.opacity(0.7), in: Capsule())
                     .frame(maxHeight: .infinity, alignment: .top).padding(.top, 60)
             }
-            if enabled && !rows.isEmpty {
+            if enabled && (showFPS || !rows.isEmpty) {
                 NCOCanvas(engine: engine, rows: rows, generation: generation,
                           style: NCOAppearance(scale: scale, speed: speed, limit: max(1, min(1000, limit)),
                                                delay: Double(delay + seriesDelay) / 10, filled: filled,
-                                               overlap: overlap, full: full, spacing: spacing, adaptive: adaptive))
+                                               overlap: overlap, full: full, spacing: spacing, adaptive: adaptive,
+                                               quality: quality, fps: fps, showFPS: showFPS, font: font,
+                                               weight: weight, outline: outline, shadow: shadow))
                     .opacity(opacity)
             }
         }
@@ -196,7 +215,7 @@ private final class NCOSurface: UIView {
     private struct Active {
         let path: NCOTrajectory
         let y: CGFloat
-        let layer: CATextLayer
+        let layer: CALayer
         let pixels: Int
     }
 
@@ -216,18 +235,53 @@ private final class NCOSurface: UIView {
     private var aspect = 16.0 / 9
     private var checked: CFTimeInterval = 0
     private let viewport = UIView()
+    private let counter = UILabel()
+    private var frames = 0
+    private var period: CFTimeInterval = 0
+    private var requested = 0
+    private var clock = NCOPlaybackClock()
+    private var pixelScale: CGFloat = 1
+    private var pool: [CALayer] = []
+    private let glyphs = NSCache<NSString, UIImage>()
+    private let pixelLimit = ProcessInfo.processInfo.physicalMemory >= 7_000_000_000 ? 28_000_000 : 14_000_000
+
+    private func recycle(_ layer: CALayer) {
+        layer.removeFromSuperlayer()
+        layer.contents = nil
+        if pool.count < 256 { pool.append(layer) }
+    }
+
+    @objc private func lowMemory() {
+        glyphs.removeAllObjects()
+        pool.removeAll()
+        pressure = 40
+    }
 
     func configure(engine: any PlaybackEngine, rows: [NCOComment], generation: UUID, style: NCOAppearance) {
         guard self.engine !== engine || self.style != style || self.generation != generation else { return }
+        if self.engine !== engine { clock = NCOPlaybackClock() }
+        if self.style != style { glyphs.removeAllObjects() }
         self.engine = engine
         self.generation = generation
         self.rows = rows
         self.style = style
         last = -.infinity
         checked = 0
+        counter.isHidden = !style.showFPS
         if viewport.superview == nil {
             viewport.clipsToBounds = true
             addSubview(viewport)
+            glyphs.totalCostLimit = pixelLimit * 2
+            glyphs.countLimit = 1024
+            counter.font = .monospacedDigitSystemFont(ofSize:12,weight:.semibold)
+            counter.textColor = .white
+            counter.backgroundColor = UIColor.black.withAlphaComponent(0.65)
+            counter.textAlignment = .center
+            counter.layer.cornerRadius = 6
+            counter.clipsToBounds = true
+            addSubview(counter)
+            NotificationCenter.default.addObserver(self,selector:#selector(lowMemory),
+                name:UIApplication.didReceiveMemoryWarningNotification,object:nil)
         }
     }
 
@@ -236,7 +290,8 @@ private final class NCOSurface: UIView {
         stop()
         guard window != nil else { return }
         let display = CADisplayLink(target: self, selector: #selector(tick))
-        display.preferredFramesPerSecond = 30
+        requested = 0
+        period = 0
         display.add(to: .main, forMode: .common)
         link = display
     }
@@ -248,11 +303,37 @@ private final class NCOSurface: UIView {
 
     @objc private func tick() {
         guard let engine, let style, bounds.width > 0, bounds.height > 0 else { return }
-        let target = engine.timeControl == .playing ? 30 : 4
-        if link?.preferredFramesPerSecond != target { link?.preferredFramesPerSecond = target }
-        let t = engine.currentTime - style.delay
-        guard t.isFinite else { return }
-        let now = CACurrentMediaTime()
+        guard let link, let screen = window?.screen else { return }
+        let playing = engine.timeControl == .playing
+        let target = playing ? NCODisplayPolicy.fps(style.fps,maximum:screen.maximumFramesPerSecond) : 10
+        if requested != target {
+            requested = target
+            let hz = Float(target)
+            link.preferredFrameRateRange = CAFrameRateRange(minimum:min(30,hz),maximum:hz,preferred:hz)
+            frames = 0
+            period = link.timestamp
+        }
+        if style.showFPS {
+            counter.frame = CGRect(x:safeAreaInsets.left + 10,y:safeAreaInsets.top + 8,width:146,height:25)
+            frames += 1
+            let elapsed = link.timestamp - period
+            if elapsed >= 1 {
+                let value = Int((Double(frames - 1) / elapsed).rounded())
+                counter.text = "\(value) fps  •  \(active.count) 件"
+                frames = 1
+                period = link.timestamp
+            }
+        }
+        let media = engine.currentTime
+        guard media.isFinite else { return }
+        let now = link.targetTimestamp
+        let t = clock.sample(media:media,now:now,rate:Double(engine.rate),playing:playing) - style.delay
+        let scale = NCODisplayPolicy.scale(style.quality,display:traitCollection.displayScale,native:screen.nativeScale)
+        if scale != pixelScale {
+            pixelScale = scale
+            glyphs.removeAllObjects()
+            last = -.infinity
+        }
         if now - checked >= 1 {
             checked = now
             if let av = engine as? AVPlayerEngine {
@@ -273,18 +354,18 @@ private final class NCOSurface: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        if lastSize != frame.size || t < last || t - last > 0.6 {
+        if clock.jumped || lastSize != frame.size || t < last || t - last > 0.6 {
             lastSize = frame.size
             cursor = rows.firstIndex(atOrAfter: t - duration)
-            for entry in active { entry.layer.removeFromSuperlayer() }
+            for entry in active { recycle(entry.layer) }
             active.removeAll(keepingCapacity: true)
             pixelCost = 0
             lanes.reset(count: Int(area / pitch))
         } else if t == last && cursor >= rows.firstIndex(atOrAfter: t.nextUp) { return }
         last = t
-        if style.adaptive && target == 30 && lastFrame > 0 {
+        if style.adaptive && playing && lastFrame > 0 {
             let cost = now - lastFrame
-            if cost > 0.052 { pressure = min(40, pressure + 4) }
+            if cost > 1.8 / Double(target) { pressure = min(40, pressure + 4) }
             else { pressure = max(0, pressure - 1) }
         } else { pressure = 0 }
         lastFrame = now
@@ -294,28 +375,36 @@ private final class NCOSurface: UIView {
         for i in active.indices.reversed() where active[i].path.start + active[i].path.duration <= t {
             let expired = active.remove(at: i)
             pixelCost -= expired.pixels
-            expired.layer.removeFromSuperlayer()
+            recycle(expired.layer)
         }
         let end = rows.firstIndex(atOrAfter: t.nextUp)
         cursor = max(cursor, end - max(cap, 100))
         // Limit glyph shaping per tick. Late entries keep their original video timestamps.
+        let deadline = CACurrentMediaTime() + (trim ? 0.18 : 0.38) / Double(max(30,target))
         var budget = trim ? 8 : 48
-        while cursor < end && active.count < cap && budget > 0 {
+        while cursor < end && active.count < cap && budget > 0 && CACurrentMediaTime() < deadline {
             let row = rows[cursor]
             cursor += 1
             let position = row.placement
             let life = position == .scroll ? duration : duration * 0.6
             guard row.time + life > t else { continue }
             budget -= 1
-            let layer = makeText(row, size: size, maxWidth: position == .scroll ? width * 2 : width,
-                                 height: area, compact: trim || style.limit > 150)
-            let pixels = Int(layer.bounds.width * layer.bounds.height * layer.contentsScale * layer.contentsScale)
-            // Keep texture memory bounded even for full-screen multi-line art.
-            guard pixels + pixelCost < 14_000_000 else { continue }
-            let path = NCOTrajectory(start: row.time, duration: life, width: layer.bounds.width, placement: position)
-            let span = Int(ceil(layer.bounds.height / pitch))
-            guard let lane = lanes.place(path, screen: width, span: span, overlap: style.overlap) else { continue }
-            let y = min(max(0, area - layer.bounds.height), Double(lane) * pitch)
+            guard let image = makeText(row, style:style, size:size,
+                                       maxWidth:position == .scroll ? width * 2 : width, height:area),
+                  let texture = image.cgImage else { continue }
+            let pixels = texture.width * texture.height
+            guard pixels + pixelCost <= pixelLimit else { continue }
+            let path = NCOTrajectory(start:row.time,duration:life,width:image.size.width,placement:position)
+            let span = Int(ceil(image.size.height / pitch))
+            guard let lane = lanes.place(path, screen:width, span:span, overlap:style.overlap) else { continue }
+            let y = min(max(0, area - image.size.height), Double(lane) * pitch)
+            let layer = pool.popLast() ?? CALayer()
+            layer.anchorPoint = .zero
+            layer.bounds = CGRect(origin:.zero,size:image.size)
+            layer.contentsScale = image.scale
+            layer.contents = texture
+            layer.minificationFilter = .linear
+            layer.magnificationFilter = .linear
             viewport.layer.addSublayer(layer)
             active.append(Active(path: path, y: y, layer: layer, pixels: pixels))
             pixelCost += pixels
@@ -323,35 +412,80 @@ private final class NCOSurface: UIView {
         if active.count >= cap { cursor = end }
         for entry in active {
             let x = entry.path.x(at: t, screen: width)
-            entry.layer.position = CGPoint(x: x, y: entry.y)
+            let origin = viewport.frame.origin
+            let alignedY = ((entry.y + origin.y) * pixelScale).rounded() / pixelScale - origin.y
+            let alignedX = ((x + origin.x) * pixelScale).rounded() / pixelScale - origin.x
+            entry.layer.position = CGPoint(x:alignedX, y:alignedY)
         }
     }
 
-    // Shape only at admission, then move the cached texture through Core Animation.
-    private func makeText(_ row: NCOComment, size: CGFloat, maxWidth: CGFloat,
-                          height: CGFloat, compact: Bool) -> CATextLayer {
+    // Paint edges once at device resolution. Identical posts can share a texture
+    // while keeping independent timings, positions, IDs and visibility.
+    private func makeText(_ row: NCOComment, style: NCOAppearance, size: CGFloat,
+                          maxWidth: CGFloat, height: CGFloat) -> UIImage? {
         let factor = row.commands.contains("big") ? 1.3 : row.commands.contains("small") ? 0.76 : 1.0
-        var font = UIFont.systemFont(ofSize: size * factor, weight: .heavy)
+        let point = size * factor
+        let rgb = Self.rgb(row.commands)
+        // Font and stroke settings invalidate the cache in configure().
+        let key = "\(point)|\(rgb)|\(maxWidth)|\(height)|\(row.body)" as NSString
+        if let cached = glyphs.object(forKey:key) { return cached }
+        let weight = max(0,min(2,style.weight))
+        var font = UIFont.systemFont(ofSize:point,weight:[UIFont.Weight.regular,.bold,.heavy][weight])
+        if style.font == 1, let rounded = font.fontDescriptor.withDesign(.rounded) {
+            font = UIFont(descriptor:rounded,size:point)
+        } else if style.font == 2 || style.font == 3 {
+            let names = style.font == 2 ? ["HiraginoSans-W3","HiraginoSans-W6","HiraginoSans-W8"] :
+                                          ["HiraginoMinchoProN-W3","HiraginoMinchoProN-W6","HiraMinProN-W6"]
+            font = UIFont(name:names[weight],size:point) ?? font
+        }
+        let color = UIColor(red:CGFloat((rgb >> 16) & 255)/255, green:CGFloat((rgb >> 8) & 255)/255,
+                            blue:CGFloat(rgb & 255)/255,alpha:1)
+        let edge: UIColor = rgb == 0 ? .white : .black
         let text = row.body as NSString
-        let measured = text.size(withAttributes: [.font: font])
-        let fit = min(1, (maxWidth - 6) / max(1, measured.width), (height - 6) / max(1, measured.height))
-        if fit < 1 { font = font.withSize(max(4, font.pointSize * fit)) }
-        let color = Self.color(row.commands)
-        let content = NSAttributedString(string: row.body, attributes: [
-            .font: font, .foregroundColor: color,
-            .strokeColor: color == .black ? UIColor.white : UIColor.black, .strokeWidth: -4.0
-        ])
-        let bounds = content.boundingRect(with: CGSize(width: maxWidth, height: height),
-                                          options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
-        let layer = CATextLayer()
-        layer.bounds = CGRect(x: 0, y: 0, width: min(maxWidth, ceil(bounds.width) + 6),
-                              height: min(height, ceil(bounds.height) + 4))
-        layer.anchorPoint = .zero
-        layer.contentsScale = compact ? 1 : 2
-        layer.alignmentMode = .center
-        layer.string = content
-        layer.drawsAsynchronously = true
-        return layer
+        let pad = ceil(1 + point * style.outline / 200 + style.shadow * 2)
+        let space = CGSize(width:maxWidth - pad * 2,height:height - pad * 2)
+        guard space.width > 0, space.height > 0 else { return nil }
+        let options: NSStringDrawingOptions = [.usesLineFragmentOrigin,.usesFontLeading]
+        func measure(_ font: UIFont) -> CGSize {
+            text.boundingRect(with:CGSize(width:CGFloat.greatestFiniteMagnitude,height:CGFloat.greatestFiniteMagnitude),
+                              options:options,attributes:[.font:font],context:nil).size
+        }
+        var bounds = measure(font)
+        let fit = min(1, space.width / max(1,bounds.width),space.height / max(1,bounds.height))
+        if fit < 1 {
+            font = font.withSize(max(4,point * fit))
+            bounds = measure(font)
+        }
+        let rect = CGRect(x:pad,y:pad,width:min(space.width,ceil(bounds.width)+1),height:min(space.height,ceil(bounds.height)))
+        let extent = CGSize(width:ceil(rect.width + 2 * pad),height:ceil(rect.height + 2 * pad))
+        guard extent.width * pixelScale <= 8192, extent.height * pixelScale <= 8192,
+              extent.width * extent.height * pixelScale * pixelScale <= 4_000_000 else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = pixelScale
+        format.opaque = false
+        format.preferredRange = .standard
+        let image = UIGraphicsImageRenderer(size:extent,format:format).image { renderer in
+            let context = renderer.cgContext
+            context.setAllowsAntialiasing(true)
+            context.setShouldAntialias(true)
+            context.setLineJoin(.round)
+            let fill: [NSAttributedString.Key:Any] = [.font:font,.foregroundColor:color]
+            if style.outline > 0 || style.shadow > 0 {
+                context.saveGState()
+                if style.shadow > 0 {
+                    context.setShadow(offset:CGSize(width:0,height:style.shadow),blur:style.shadow,
+                                      color:UIColor.black.withAlphaComponent(0.8).cgColor)
+                }
+                var stroke = fill
+                stroke[.strokeColor] = edge
+                stroke[.strokeWidth] = style.outline
+                text.draw(with:rect,options:options,attributes:stroke,context:nil)
+                context.restoreGState()
+            }
+            text.draw(with:rect,options:options,attributes:fill,context:nil)
+        }
+        if let data = image.cgImage { glyphs.setObject(image,forKey:key,cost:data.bytesPerRow * data.height) }
+        return image
     }
 
     private static let colors: [String: Int] = [
@@ -361,15 +495,14 @@ private final class NCOSurface: UIView {
         "cyan2": 0x00cccc, "blue2": 0x3399ff, "purple2": 0x6633cc, "black2": 0x666666
     ]
 
-    private static func color(_ commands: [String]) -> UIColor {
+    private static func rgb(_ commands: [String]) -> Int {
         for command in commands {
             let custom = command.hasPrefix("#") && command.count == 7 ? Int(command.dropFirst(), radix: 16) : nil
             if let rgb = colors[command] ?? custom {
-                return UIColor(red: CGFloat((rgb >> 16) & 255) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
-                               blue: CGFloat(rgb & 255) / 255, alpha: 1)
+                return rgb
             }
         }
-        return .white
+        return 0xffffff
     }
 }
 #endif

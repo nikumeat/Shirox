@@ -9,6 +9,13 @@ struct NCOProgress {
     var added = 0
     var total = 0
     var target = 0
+    var normal = 0
+    var multiplier = 0
+    var sources: [String:Int] = [:]
+    var videoTotal = 0
+    var measured: Int { multiplier > 0 ? videoTotal : total }
+    var achieved: Double? { normal > 0 ? Double(videoTotal) / Double(normal) : nil }
+    var percent: Int? { target > 0 ? min(100, Int(100 * Double(measured) / Double(target))) : nil }
 }
 
 struct NCOThread {
@@ -98,6 +105,7 @@ struct NCOWatch {
 struct NCOHistoryPage {
     var posts: [NCOPost]
     var next: Int
+    var reachedPCStart = false
     init(_ body: Data, target: NCOThread, when: Int) throws {
         guard let threads = (try NCOClient.json(body)["data"] as? NCOClient.Object)?["threads"] as? [NCOClient.Object],
               let thread = threads.first(where: { t in
@@ -108,6 +116,7 @@ struct NCOHistoryPage {
         next = 0
         guard let earliest = posts.min(by: { ($0.no ?? Int.max) < ($1.no ?? Int.max) }) else { return }
         guard let n = earliest.no, n > 0 else { throw NCOError.invalid }
+        reachedPCStart = n < 5
         if n == 1 { return }
         let formatter = ISO8601DateFormatter()
         let raw = earliest.postedAt ?? ""
@@ -154,13 +163,26 @@ extension NCOStore {
             guard !videos.isEmpty else { throw NCOError.noMatch }
             let db = try NCOArchive(archiveURL(ep))
             let known = Set(record.tracks.flatMap { $0.rows.map(\.postKey) })
-            state.total += try db.info().total
+            state.normal = videos.reduce(0) { $0 + $1.fetched }
+            state.multiplier = options.multiplier
+            if options.multiplier > 0 {
+                state.target = NCOLoadPlan.estimate(seconds:videos.map { $0.candidate.seconds },multiplier:options.multiplier)
+            }
+            for track in record.tracks where track.inactive != true {
+                state.sources[track.candidate.id, default:0] += track.rows.count
+            }
+            for (key,n) in try db.info().sources where state.sources[key] != nil || key == "JSON" {
+                state.sources[key, default:0] += n
+            }
+            state.total = state.sources.values.reduce(0,+)
+            state.videoTotal = videos.reduce(0) { $0 + (state.sources[$1.candidate.id] ?? 0) }
             if state.total >= options.requested {
                 state.message = "指定件数に到達。上限を上げるかALLを選んでください"
                 return
             }
             #if os(iOS)
-            let signedIn = await NCOAccount.shared.connected
+            let signedIn = await NCOAccount.shared.verify()
+            let sessionID = await NCOAccount.shared.generation
             #else
             let signedIn = false
             #endif
@@ -168,6 +190,7 @@ extension NCOStore {
                 state.message = "日時指定が拒否されています。公式サイトでログインするか、JSONを読み込んでください"
                 return
             }
+            var hitLimit = false
             for track in videos {
                 if state.total >= options.requested { break }
                 let id = track.candidate.id
@@ -178,8 +201,16 @@ extension NCOStore {
                     let key = [id,target.id,target.fork].joined(separator: "|")
                     var when = try db.cursor(key) ?? Int(Date().timeIntervalSince1970)
                     var renewed = false
+                    var completed = try db.pages(key)
                     while when > 0 && state.total < options.requested {
+                        if options.multiplier > 0 && completed >= options.multiplier {
+                            hitLimit = true
+                            break
+                        }
                         try check(ep,ticket)
+                        #if os(iOS)
+                        if signedIn, await NCOAccount.shared.generation != sessionID { throw CancellationError() }
+                        #endif
                         state.message = id + " ・ " + target.fork + " ・ " + Date(timeIntervalSince1970: Double(when)).formatted()
                         progress[ep.key] = state
                         let page: NCOHistoryPage
@@ -191,6 +222,12 @@ extension NCOStore {
                             continue
                         } catch NCOError.service(let code) where code.contains("INVALID_TOKEN") {
                             if !signedIn { await NCOPacer.shared.denyHistory() }
+                            #if os(iOS)
+                            if signedIn, await NCOAccount.shared.verify(force:true) {
+                                state.message = id + " ・ " + code + "。ログインは有効ですが日時指定が拒否されました"
+                                return
+                            }
+                            #endif
                             state.message = id + " ・ " + code + "。公式サイトのログイン状態を確認するか、PCのJSONを読み込んでください"
                             return
                         }
@@ -199,19 +236,23 @@ extension NCOStore {
                                                   checkpoint:(key,when,page.next)) { emit in
                             for post in page.posts { try emit(post) }
                         }
+                        completed += 1
+                        state.sources[id, default:0] += count
                         state.pages += 1
                         state.added += count
                         state.total += count
+                        state.videoTotal += count
                         renewed = false
                         if when == page.next && state.total < options.requested {
                             state.message = id + " ・ 同じ取得位置のため中断しました"
                             return
                         }
                         when = page.next
+                        if options.multiplier > 0 && page.reachedPCStart { break }
                     }
                 }
             }
-            state.message = state.total >= options.requested ? "指定件数に到達" : "取得可能な範囲の読み込みが終了しました"
+            state.message = state.total >= options.requested ? "指定件数に到達" : hitLimit ? "指定倍率のページ数に到達" : "取得可能な範囲の読み込みが終了しました"
         } catch is CancellationError {
             state.message = "中断しました。保存した位置から再開できます"
         } catch {

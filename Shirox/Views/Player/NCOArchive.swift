@@ -227,6 +227,7 @@ final class NCOArchive {
             CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY,src TEXT,t INTEGER,body BLOB);
             CREATE INDEX IF NOT EXISTS playback ON posts(t);
             CREATE INDEX IF NOT EXISTS by_source ON posts(src);
+            CREATE TABLE IF NOT EXISTS page_counts(k TEXT PRIMARY KEY,n INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS cursors(k TEXT PRIMARY KEY,stamp INTEGER);
             """)
     }
@@ -240,6 +241,13 @@ final class NCOArchive {
         let s = try NCOStatement(db, "SELECT stamp FROM cursors WHERE k=?")
         s.set(1,key)
         return try s.next() ? Int(sqlite3_column_int64(s.sql,0)) : nil
+    }
+
+    // Existing v4 cursors remain valid. Only pages completed since v5 are counted.
+    func pages(_ key: String) throws -> Int {
+        let q = try NCOStatement(db, "SELECT n FROM page_counts WHERE k=?")
+        q.set(1,key)
+        return try q.next() ? Int(sqlite3_column_int64(q.sql,0)) : 0
     }
 
     func info() throws -> NCOArchiveInfo {
@@ -282,6 +290,11 @@ final class NCOArchive {
                 q.set(1,key)
                 sqlite3_bind_int64(q.sql,2,Int64(overflow ? current : next))
                 try q.finish()
+                if !overflow && next != current {
+                    let step = try NCOStatement(db, "INSERT INTO page_counts VALUES(?,1) ON CONFLICT(k) DO UPDATE SET n=n+1")
+                    step.set(1,key)
+                    try step.finish()
+                }
             }
             try execute("COMMIT")
             return n
