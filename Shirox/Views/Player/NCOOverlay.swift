@@ -60,8 +60,6 @@ struct NCOOverlay: View {
 
     init(episode: NCOEpisode, engine: any PlaybackEngine, filled: Bool) {
         self.episode = episode
-        if self.engine !== engine { clock = NCOPlaybackClock() }
-        if self.style != style { glyphs.removeAllObjects() }
         self.engine = engine
         self.filled = filled
         _delay = AppStorage(wrappedValue: 0, episode.delayKey)

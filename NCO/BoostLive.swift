@@ -20,6 +20,11 @@ import Foundation
             let state = await store.state(ep)
             print("history",state.pages,state.added,state.message)
             print("reports",record.reports,"normal",state.normal,"target",state.target,"actual",state.total)
+            // Re-use the very same snapshot for each mode once the server has
+            // denied history. No extra network probes against a denied endpoint.
+            if await NCOPacer.shared.historyDenied {
+                await store.checkDeniedPlans(ep,record,opts)
+            }
             let output = try await store.exportFile(ep)
             defer { try? FileManager.default.removeItem(at:output) }
             let json = try Data(contentsOf:output)
@@ -34,6 +39,24 @@ import Foundation
             if mix, let path = CommandLine.arguments.dropFirst().first {
                 try json.write(to: URL(fileURLWithPath:path))
             }
+        }
+    }
+}
+
+private extension NCOStore {
+    func checkDeniedPlans(_ ep: NCOEpisode, _ record: NCORecord, _ options: NCOFetchOptions) async {
+        let ticket = UUID()
+        pending[ep.key] = ticket
+        defer { pending[ep.key] = nil }
+        for factor in [5,10,50,100,0] {
+            var opts = options
+            opts.multiplier = factor
+            await extend(ep,record:record,options:opts,ticket:ticket)
+            let value = state(ep)
+            precondition(value.total == record.count && value.pages == 0 && value.added == 0)
+            precondition(value.achieved == 1 && value.percent == (factor == 0 ? nil : Int(100 * Double(value.videoTotal) / Double(value.target))))
+            print("denied-session",factor == 0 ? "ALL" : String(factor),"target",value.target,
+                  "video",value.videoTotal,"saved",value.total,"pages",value.pages)
         }
     }
 }
