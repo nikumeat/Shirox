@@ -113,28 +113,22 @@ final class NCOAccount: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     }
 
     // Interactive browsing is independent of the authenticated background worker.
-    private func browsingURL(_ url: URL?) -> Bool {
-        guard let url else { return false }
-        if url.absoluteString == "about:blank" || url.absoluteString == "about:srcdoc" { return true }
-        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return false }
-        return url.host?.isEmpty == false
-    }
-
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         let interactive = webView === web || webView === popup
         let url = action.request.url
-        if interactive {
-            guard browsingURL(url) else {
-                if action.targetFrame?.isMainFrame != false { problem = "このリンクはWebページではありません" }
-                decisionHandler(.cancel)
-                return
-            }
-        } else if action.targetFrame?.isMainFrame == false {
-            decisionHandler(url?.scheme == "https" || url?.absoluteString == "about:blank" ? .allow : .cancel)
+        if action.targetFrame?.isMainFrame == false {
+            let embedded = url?.scheme == "https" || url?.absoluteString == "about:blank" ||
+                url?.absoluteString == "about:srcdoc"
+            decisionHandler(embedded ? .allow : .cancel)
             return
-        } else if !NCOLoginPolicy.allows(url,interactive:false) {
-            workerFailure = true
+        }
+        let blank = interactive && url?.absoluteString == "about:blank" &&
+            (webView === popup || (action.targetFrame == nil &&
+                NCOLoginPolicy.allows(action.sourceFrame.request.url,interactive:true)))
+        guard blank || NCOLoginPolicy.allows(url,interactive:interactive) else {
+            if interactive { problem = "ニコニコとAppleの許可済み認証先以外への移動を停止しました" }
+            else { workerFailure = true }
             decisionHandler(.cancel)
             return
         }
@@ -143,9 +137,7 @@ final class NCOAccount: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard webView === (popup ?? web) else { return }
-        let prefix = webView.url?.scheme == "http" ? "HTTP · " : ""
-        host = prefix + (webView.url?.host ?? "")
-        problem = ""
+        host = webView.url?.host ?? ""
     }
 
     // Validate the destination of server redirects as well as user actions.
@@ -154,7 +146,8 @@ final class NCOAccount: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         let interactive = webView === web || webView === popup
         guard response.isForMainFrame else { decisionHandler(.allow); return }
         let url = response.response.url
-        guard (interactive ? browsingURL(url) : NCOLoginPolicy.allows(url,interactive:false)) else {
+        guard NCOLoginPolicy.allows(url,interactive:interactive) ||
+              (webView === popup && url?.absoluteString == "about:blank") else {
             if !interactive { workerFailure = true }
             problem = "許可されていない認証先への転送を停止しました"
             decisionHandler(.cancel)
@@ -170,7 +163,8 @@ final class NCOAccount: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard webView === web, action.targetFrame == nil,
-              browsingURL(action.request.url) else {
+              NCOLoginPolicy.allows(action.sourceFrame.request.url,interactive:true),
+              NCOLoginPolicy.allows(action.request.url,interactive:true) || action.request.url?.absoluteString == "about:blank" else {
             if webView !== worker { problem = "認証用ウィンドウの遷移先を確認できません" }
             return nil
         }
