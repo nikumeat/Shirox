@@ -207,7 +207,7 @@ struct PlayerView: View {
     @AppStorage("speedBoostTolerance") private var speedBoostTolerance: Int = 10
     @AppStorage("playerHoldAction") private var playerHoldAction = "speed"
     @AppStorage("preferredQuality") private var preferredQuality: String = "auto"
-    @State private var playbackSpeed: Double = 1.0
+    @AppStorage("player.selectedRate") private var playbackSpeed: Double = 1.0
     @State private var volume: Float = 1.0
     /// The top bar's mute button. The engine plays at no volume while it's on; `volume` keeps
     /// what it comes back to.
@@ -315,6 +315,9 @@ struct PlayerView: View {
     // PiP (iOS only)
     #if os(iOS)
     @State private var pipTrigger = 0
+    @State private var pipProblem = ""
+    @State private var normalPiPProblem = false
+    @State private var offerNormalPiP = false
     #endif
 
     init(stream: StreamResult, streams: [StreamResult] = [], customDismiss: (() -> Void)? = nil, context: PlayerContext? = nil, onWatchNext: WatchNextLoader? = nil, onStreamExpired: StreamRefetchLoader? = nil, onSequelNeeded: SequelLoader? = nil, onSequelAdvanced: ((SequelNavigation) -> Void)? = nil, onFinished: ((PlayerContext) -> Void)? = nil) {
@@ -486,6 +489,13 @@ struct PlayerView: View {
         }
         .ignoresSafeArea()
         #if os(iOS)
+        .alert("PiPを開始できません",isPresented:$normalPiPProblem) {
+            Button("common.ok",role:.cancel) {}
+        } message: { Text(pipProblem) }
+        .alert("コメント付きPiPを開始できません",isPresented:$offerNormalPiP) {
+            Button("通常のPiPで再生") { startNormalPiP() }
+            Button("キャンセル",role:.cancel) {}
+        } message: { Text(pipProblem) }
         .alert("app.save_frame", isPresented: $showFrameSaveAlert) {
             Button("common.ok", role: .cancel) { }
         } message: {
@@ -585,6 +595,11 @@ struct PlayerView: View {
             engine?.volume = engineVolume
         }
         .onChangeOf(playbackSpeed) { newSpeed in
+            #if os(iOS)
+            if #available(iOS 16.0, *), let av = engine as? AVPlayerEngine {
+                av.player.defaultRate = Float(newSpeed)
+            }
+            #endif
             if castManager.isConnected {
                 castManager.setPlaybackRate(Float(newSpeed))
                 return
@@ -688,7 +703,7 @@ struct PlayerView: View {
             // watched somewhere: Picture in Picture, AirPlay, a TV the phone mirrors to, a cast.
             if !UserDefaults.standard.bool(forKey: "playerPlayInBackground"), isPlaying,
                !castManager.isConnected, !Self.isAirPlayRouteActive, !externalDisplayConnected,
-               !PlayerPresenter.shared.isPlayerHiddenForPictureInPicture {
+               !MPVPictureInPicture.shared.busy, !PlayerPresenter.shared.isPlayerHiddenForPictureInPicture {
                 Logger.shared.log("[Player] Left the app; pausing (Play in Background is off)", type: "Player")
                 togglePlayPause()
             }
@@ -720,6 +735,7 @@ struct PlayerView: View {
             // resign-active never set backgroundedAt, so it reads 0 and we take the cheap path.
             let suspendedFor = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
             backgroundedAt = nil
+            if MPVPictureInPicture.shared.busy { return }
             // Once iOS suspends us the forward buffer is evicted and the source dies — a
             // streaming CDN URL expires, a download's localhost HLS proxy loses its sockets. A
             // PAUSED player has no stall watchdog (it never enters .waitingToPlayAtSpecifiedRate),
@@ -1463,6 +1479,41 @@ struct PlayerView: View {
         return nil
     }
 
+    #if os(iOS)
+    private func startNormalPiP() {
+        if let mpv = engine as? MPVEngine {
+            MPVPictureInPicture.shared.toggle(engine:mpv,speed:Float(playbackSpeed)) { message in
+                pipProblem = message
+                normalPiPProblem = true
+            }
+        } else {
+            pipTrigger += 1
+        }
+    }
+
+    private func startPlayerPiP() {
+        guard let engine else { return }
+        let pip = MPVPictureInPicture.shared
+        if pip.busy { pip.stop(); return }
+        guard UserDefaults.standard.object(forKey:"nco.pip.enabled") as? Bool ?? true else {
+            startNormalPiP()
+            return
+        }
+        guard let context = currentContext, !castManager.isConnected, !mpvOnExternalDisplay else {
+            pipProblem = "話数が不明な動画、キャスト中、外部画面出力中は合成できません。"
+            offerNormalPiP = true
+            return
+        }
+        let captions = subtitleRoute == .cues && subtitleSettings.enabled ? subtitleCues : []
+        let video = NCOPiPVideo(engine:engine,episode:NCOEpisode(context,duration:duration),
+                                cues:captions,subtitleDelay:subtitleSettings.delaySeconds)
+        pip.toggle(engine:engine,video:video,speed:Float(playbackSpeed)) { reason in
+            pipProblem = reason
+            offerNormalPiP = true
+        }
+    }
+    #endif
+
     @ViewBuilder
     private func topBarView(topPad: CGFloat, isLandscape: Bool) -> some View {
         PlayerTopBar(
@@ -1476,11 +1527,7 @@ struct PlayerView: View {
                 MacPlayerWindowManager.shared.togglePictureInPicture()
                 #endif
                 #if os(iOS)
-                if let mpv = engine as? MPVEngine {
-                    MPVPictureInPicture.shared.toggle(engine: mpv)
-                } else {
-                    pipTrigger += 1
-                }
+                startPlayerPiP()
                 #endif
             },
             onInfo: castManager.isConnected ? nil : toggleVideoInfo,
@@ -2402,7 +2449,7 @@ struct PlayerView: View {
         #if os(iOS)
         inactivePauseTask?.cancel()
         inactivePauseTask = nil
-        guard pauseWhenInactive, isPlaying, engine != nil,
+        guard pauseWhenInactive, isPlaying, engine != nil, !MPVPictureInPicture.shared.busy,
               !castManager.isConnected, !Self.isAirPlayRouteActive else { return }
         inactivePauseTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 400_000_000)
@@ -2633,8 +2680,13 @@ struct PlayerView: View {
         // loopback), so applying it there is what produced "buffering even after download".
         e.waitsToMinimizeStalling = !isLocalPlayback
         e.volume = engineVolume
+        #if os(iOS)
+        if #available(iOS 16.0, *), let av = e as? AVPlayerEngine {
+            av.player.defaultRate = Float(playbackSpeed)
+        }
+        #endif
+        // Setting a positive rate starts either engine. A subsequent play() would reset MPV to 1x.
         e.rate = Float(playbackSpeed)
-        e.play() // Ensure player starts
         isPlaying = true
         engine = e
         hideStreamSubtitlesIfDrawingOurs()
@@ -4885,7 +4937,7 @@ struct VideoLayerView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PlayerLayerUIView, context: Context) {
-        uiView.player = player
+        if !MPVPictureInPicture.shared.holds(uiView.playerLayer) { uiView.player = player }
         uiView.playerLayer.videoGravity = videoGravity
         if pipTrigger > context.coordinator.lastPipTrigger {
             context.coordinator.lastPipTrigger = pipTrigger
@@ -4906,6 +4958,11 @@ class PlayerLayerUIView: UIView {
         super.init(frame: .zero)
         self.player = player
         playerLayer.videoGravity = .resizeAspect
+        MPVPictureInPicture.shared.attach(to:playerLayer)
+    }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        MPVPictureInPicture.shared.layout(in:playerLayer,bounds:bounds)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }

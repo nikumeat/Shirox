@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 import QuartzCore
 
-private struct NCOAppearance: Equatable {
+struct NCOAppearance: Equatable {
     let scale: Double
     let speed: Double
     let limit: Int
@@ -20,6 +20,7 @@ private struct NCOAppearance: Equatable {
     let weight: Int
     let outline: Double
     let shadow: Double
+    let placement: NCOPlacementStyle
 }
 
 struct NCOOverlay: View {
@@ -44,6 +45,10 @@ struct NCOOverlay: View {
     @AppStorage("nco.outline") private var outline = 6.0
     @AppStorage("nco.shadow") private var shadow = 0.0
 
+    @AppStorage("nco.placement") private var mode = NCOPlacementMode.dense
+    @AppStorage("nco.randomness") private var randomness = 0.8
+    @AppStorage("nco.tolerance") private var tolerance = 1.0
+    @AppStorage("nco.coverage") private var coverage = 1.0
     @AppStorage("nco.adaptive") private var adaptive = true
     @AppStorage("nco.easy") private var easy = true
     @AppStorage("nco.words") private var words = ""
@@ -66,6 +71,10 @@ struct NCOOverlay: View {
         _seriesDelay = AppStorage(wrappedValue: 0, episode.seriesDelayKey)
     }
 
+    private var placement: NCOPlacementStyle {
+        NCOPlacementStyle(mode:mode,randomness:randomness,tolerance:tolerance,coverage:coverage)
+    }
+
     var body: some View {
         ZStack {
             if enabled && showHint {
@@ -79,7 +88,7 @@ struct NCOOverlay: View {
                                                delay: Double(delay + seriesDelay) / 10, filled: filled,
                                                overlap: overlap, full: full, spacing: spacing, adaptive: adaptive,
                                                quality: quality, fps: fps, showFPS: showFPS, font: font,
-                                               weight: weight, outline: outline, shadow: shadow))
+                                               weight: weight, outline: outline, shadow: shadow, placement: placement))
                     .opacity(opacity)
             }
         }
@@ -145,14 +154,7 @@ struct NCOOverlay: View {
             let info = await store.archiveInfo(episode)
             guard info.total > 0 else { return }
             let url = await store.archiveURL(episode)
-            var shifts: [String: Double] = [:]
-            if saved == nil { for key in info.sources.keys { shifts[key] = 0 } }
-            for track in saved?.tracks ?? [] where track.inactive != true {
-                let old = "nco.offset." + episode.key + "." + track.candidate.source.rawValue
-                let prefs = UserDefaults.standard
-                let shift = prefs.object(forKey: track.offsetKey(episode)) as? Int ?? prefs.integer(forKey:old)
-                shifts[track.candidate.id] = Double(shift) / 10
-            }
+            let shifts = Self.offsets(episode,saved,info)
             var center = -Double.infinity
             while !Task.isCancelled {
                 let t = engine.currentTime - Double(delay + seriesDelay) / 10
@@ -168,7 +170,19 @@ struct NCOOverlay: View {
         }
     }
 
-    nonisolated private static func window(_ url: URL, _ t: Double, _ shifts: [String:Double], _ easy: Bool,
+    nonisolated static func offsets(_ episode: NCOEpisode, _ saved: NCORecord?, _ info: NCOArchiveInfo) -> [String:Double] {
+        var shifts: [String: Double] = [:]
+        if saved == nil { for key in info.sources.keys { shifts[key] = 0 } }
+        for track in saved?.tracks ?? [] where track.inactive != true {
+            let old = "nco.offset." + episode.key + "." + track.candidate.source.rawValue
+            let prefs = UserDefaults.standard
+            let shift = prefs.object(forKey: track.offsetKey(episode)) as? Int ?? prefs.integer(forKey:old)
+            shifts[track.candidate.id] = Double(shift) / 10
+        }
+        return shifts
+    }
+
+    nonisolated static func window(_ url: URL, _ t: Double, _ shifts: [String:Double], _ easy: Bool,
                                             _ words: String, _ users: String, _ base: [NCOComment]) async -> [NCOComment] {
         guard FileManager.default.fileExists(atPath:url.path),
               let extra = try? NCOArchive(url).window(time:t,shifts:shifts,easy:easy) else { return base }
@@ -223,7 +237,7 @@ private final class NCOSurface: UIView {
     private var generation: UUID?
     private var style: NCOAppearance?
     private var active: [Active] = []
-    private var lanes = NCOLanes()
+    private var positions = NCOPlacement()
     private var pixelCost = 0
     private var pressure = 0
     private var lastFrame: CFTimeInterval = 0
@@ -240,7 +254,7 @@ private final class NCOSurface: UIView {
     private var clock = NCOPlaybackClock()
     private var pixelScale: CGFloat = 1
     private var pool: [CALayer] = []
-    private let glyphs = NSCache<NSString, UIImage>()
+    private let textures = NCOTextures()
     private let pixelLimit = ProcessInfo.processInfo.physicalMemory >= 7_000_000_000 ? 28_000_000 : 14_000_000
 
     private func recycle(_ layer: CALayer) {
@@ -250,7 +264,7 @@ private final class NCOSurface: UIView {
     }
 
     @objc private func lowMemory() {
-        glyphs.removeAllObjects()
+        textures.clear()
         pool.removeAll()
         pressure = 40
     }
@@ -258,7 +272,7 @@ private final class NCOSurface: UIView {
     func configure(engine: any PlaybackEngine, rows: [NCOComment], generation: UUID, style: NCOAppearance) {
         guard self.engine !== engine || self.style != style || self.generation != generation else { return }
         if self.engine !== engine { clock = NCOPlaybackClock() }
-        if self.style != style { glyphs.removeAllObjects() }
+        if self.style != style { textures.clear() }
         self.engine = engine
         self.generation = generation
         self.rows = rows
@@ -269,8 +283,7 @@ private final class NCOSurface: UIView {
         if viewport.superview == nil {
             viewport.clipsToBounds = true
             addSubview(viewport)
-            glyphs.totalCostLimit = pixelLimit * 2
-            glyphs.countLimit = 1024
+            textures.setBudget(pixelLimit * 2)
             counter.font = .monospacedDigitSystemFont(ofSize:12,weight:.semibold)
             counter.textColor = .white
             counter.backgroundColor = UIColor.black.withAlphaComponent(0.65)
@@ -329,7 +342,7 @@ private final class NCOSurface: UIView {
         let scale = NCODisplayPolicy.scale(style.quality,display:traitCollection.displayScale,native:screen.nativeScale)
         if scale != pixelScale {
             pixelScale = scale
-            glyphs.removeAllObjects()
+            textures.clear()
             last = -.infinity
         }
         if now - checked >= 1 {
@@ -348,7 +361,7 @@ private final class NCOSurface: UIView {
         let duration = 5.0 / max(0.25, style.speed)
         let size = min(40, max(12, height / 16)) * style.scale
         let pitch = max(6, ceil(size * 1.65) + style.spacing)
-        let area = style.full ? height : height * 0.84
+        let area = style.placement.area(height,full:style.full)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
@@ -358,7 +371,7 @@ private final class NCOSurface: UIView {
             for entry in active { recycle(entry.layer) }
             active.removeAll(keepingCapacity: true)
             pixelCost = 0
-            lanes.reset(count: Int(area / pitch))
+            positions.reset(height:area,pitch:pitch)
         } else if t == last && cursor >= rows.firstIndex(atOrAfter: t.nextUp) { return }
         last = t
         if style.adaptive && playing && lastFrame > 0 {
@@ -387,15 +400,15 @@ private final class NCOSurface: UIView {
             let life = position == .scroll ? duration : duration * 0.6
             guard row.time + life > t else { continue }
             budget -= 1
-            guard let image = makeText(row, style:style, size:size,
+            guard let image = textures.makeText(row, style:style, pixelScale:pixelScale, size:size,
                                        maxWidth:position == .scroll ? width * 2 : width, height:area),
                   let texture = image.cgImage else { continue }
             let pixels = texture.width * texture.height
             guard pixels + pixelCost <= pixelLimit else { continue }
             let path = NCOTrajectory(start:row.time,duration:life,width:image.size.width,placement:position)
-            let span = Int(ceil(image.size.height / pitch))
-            guard let lane = lanes.place(path, screen:width, span:span, overlap:style.overlap) else { continue }
-            let y = min(max(0, area - image.size.height), Double(lane) * pitch)
+            guard let y = positions.y(index:cursor - 1,rows:rows,path:path,height:image.size.height,
+                                      screen:width,area:area,pitch:pitch,overlap:style.overlap,
+                                      style:style.placement) else { continue }
             let layer = pool.popLast() ?? CALayer()
             layer.anchorPoint = .zero
             layer.bounds = CGRect(origin:.zero,size:image.size)
@@ -411,15 +424,27 @@ private final class NCOSurface: UIView {
         for entry in active {
             let x = entry.path.x(at: t, screen: width)
             let origin = viewport.frame.origin
-            let alignedY = ((entry.y + origin.y) * pixelScale).rounded() / pixelScale - origin.y
+            let alignedY = min(height - entry.layer.bounds.height,
+                               max(0, ((entry.y + origin.y) * pixelScale).rounded() / pixelScale - origin.y))
             let alignedX = ((x + origin.x) * pixelScale).rounded() / pixelScale - origin.x
             entry.layer.position = CGPoint(x:alignedX, y:alignedY)
         }
     }
 
+}
+
+@MainActor
+final class NCOTextures {
+    private let glyphs = NSCache<NSString, UIImage>()
+    func clear() { glyphs.removeAllObjects() }
+    func setBudget(_ bytes: Int) {
+        glyphs.totalCostLimit = bytes
+        glyphs.countLimit = 1024
+    }
+
     // Paint edges once at device resolution. Identical posts can share a texture
     // while keeping independent timings, positions, IDs and visibility.
-    private func makeText(_ row: NCOComment, style: NCOAppearance, size: CGFloat,
+    func makeText(_ row: NCOComment, style: NCOAppearance, pixelScale: CGFloat, size: CGFloat,
                           maxWidth: CGFloat, height: CGFloat) -> UIImage? {
         let factor = row.commands.contains("big") ? 1.3 : row.commands.contains("small") ? 0.76 : 1.0
         let point = size * factor

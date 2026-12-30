@@ -4,6 +4,7 @@ import Foundation
 struct Tests {
     static func main() async throws {
         testV5Policies()
+        testV6Placement()
         let name = "テスト！"
         for title in ["テスト! 第０１話", "テスト！ #1", "テスト！ 1話（29話）上映会.xml"] {
             precondition(NCOCandidate(id: "", title: title).matches(title: name, episode: 1))
@@ -229,5 +230,70 @@ private func testV5Policies() {
     for i in 1...120 {
         let t = clock.sample(media:3,now:5.16+Double(i)/120,rate:2,playing:true)
         precondition(t <= 3.51)
+    }
+}
+
+private func testV6Placement() {
+    // Geometry only. These empty test records never enter a store or the application.
+    let rows = (0..<1000).map { NCOComment(id:"geometry-\($0)",time:1 + Double($0)/2000,
+                                         body:"",user:"",commands:[]) }
+    func positions(_ style: NCOPlacementStyle, _ range: Range<Int>, _ height: Double = 24,
+                   _ kind: NCOPosition = .scroll) -> [Double] {
+        var plan = NCOPlacement()
+        let area = style.area(540,full:true)
+        plan.reset(height:area,pitch:37)
+        return range.compactMap { i in
+            let path = NCOTrajectory(start:rows[i].time,duration:5,width:160,placement:kind)
+            return plan.y(index:i,rows:rows,path:path,height:height,screen:960,area:area,
+                          pitch:37,overlap:true,style:style)
+        }
+    }
+    for mode in [NCOPlacementMode.random,.dense,.chaos] {
+        let style = NCOPlacementStyle(mode:mode)
+        let y = positions(style,0..<1000)
+        precondition(positions(style,457..<1000) == Array(y.dropFirst(457)))
+        for n in [300,311,500,1000] {
+            let selected = Array(y.prefix(n))
+            precondition(selected.count == n && selected.allSatisfy { (0...516).contains($0) })
+            precondition(Set(selected).count == n)
+            precondition(selected.min()! < 24 && selected.max()! > 492)
+            let sorted = selected.sorted()
+            let gap = zip(sorted,sorted.dropFirst()).map { $1 - $0 }.max()!
+            if mode == .dense { precondition(gap < 24) }
+            print("placement",mode,n,"unique",Set(selected).count,"max center gap",Int(ceil(gap)))
+        }
+        precondition(positions(style,0..<1000,541).isEmpty)
+    }
+    let fixed = positions(NCOPlacementStyle(mode:.standard),0..<100)
+    precondition(fixed.count == 100 && Set(fixed).count < 20)
+    precondition(positions(NCOPlacementStyle(coverage:0),0..<1).isEmpty)
+    precondition(positions(NCOPlacementStyle(coverage:0.5),0..<100).max()! <= 246)
+    let blocked = positions(NCOPlacementStyle(tolerance:0),0..<100)
+    precondition(blocked.count < 24)
+    for i in blocked.indices {
+        for j in 0..<i { precondition(abs(blocked[i] - blocked[j]) >= 24) }
+    }
+    let path = NCOTrajectory(start:1,duration:5,width:100,placement:.scroll)
+    precondition(path.x(at:2,screen:960) < path.x(at:1,screen:960))
+    for cmd in ["ue","shita"] {
+        let post = NCOComment(id:cmd,time:0,body:"",user:"",commands:[cmd])
+        var place = NCOPlacement()
+        let stationary = NCOTrajectory(start:0,duration:3,width:100,placement:post.placement)
+        let y = place.y(index:0,rows:[post],path:stationary,height:24,screen:960,area:540,
+                        pitch:33,overlap:true,style:NCOPlacementStyle())
+        precondition(y == (cmd == "ue" ? 0 : 516))
+        precondition(stationary.x(at:0,screen:960) == stationary.x(at:2,screen:960))
+    }
+    for rate in [30,60,120] {
+        var clock = NCOPlaybackClock()
+        for tick in 0...rate * 10 {
+            let time = Double(tick)/Double(rate)
+            let media = floor(time * 1.75 * 24 + 1e-9)/24
+            let output = clock.sample(media:media,now:time,rate:1.75,playing:true)
+            precondition(abs(output - time * 1.75) < 0.05)
+        }
+        precondition(clock.sample(media:300,now:10.1,rate:1.75,playing:true) == 300 && clock.jumped)
+        precondition(clock.sample(media:300,now:10.2,rate:0,playing:false) == 300)
+        precondition(clock.sample(media:7,now:10.5,rate:1.75,playing:true) == 7 && clock.jumped)
     }
 }

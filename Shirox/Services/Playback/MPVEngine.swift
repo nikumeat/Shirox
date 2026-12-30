@@ -221,6 +221,7 @@ final class MPVEngine: PlaybackEngine {
         setOption("keep-open", "yes")
         setOption("input-default-bindings", "no")
         setOption("input-vo-keyboard", "no")
+        setOption("audio-pitch-correction", "yes")
         setOption("ytdl", "no")
         setOption("cache", "yes")
         // Two minutes ahead, not as far as 150 MB goes: minutes of a stream through the proxy and

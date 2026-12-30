@@ -61,6 +61,7 @@ struct NCOSettings: View {
             }
             NCODensity()
             NCODisplayControls()
+            NCOPiPControls()
             Section("表示") {
                 slider("透明度", $opacity, 0.1...1)
                 slider("文字サイズ", $scale, 0.5...2)
@@ -201,7 +202,63 @@ private struct NCODisplayControls: View {
     }
 }
 
+private struct NCOPiPControls: View {
+    @AppStorage("nco.pip.enabled") private var enabled = true
+    @AppStorage("nco.pip.scale") private var scale = 1.0
+    @AppStorage("nco.pip.opacity") private var opacity = 0.92
+    @AppStorage("nco.pip.limit") private var limit = 80
+    @AppStorage("nco.pip.placement") private var mode = NCOPlacementMode.dense
+    @AppStorage("nco.pip.fps") private var fps = 0
+    var body: some View {
+        Section {
+            Toggle("PiPにコメントを合成",isOn:$enabled).switchTint()
+            if enabled {
+                NCOPercent(title:"文字サイズ",value:$scale,maximum:2,minimum:0.5)
+                NCOPercent(title:"透明度",value:$opacity)
+                Stepper("同時表示 \(limit) 件",value:$limit,in:1...1000)
+                Slider(value:Binding(get:{Double(limit)},set:{limit = Int($0)}),in:1...1000,step:1)
+                NCOModePicker(mode:$mode)
+                Picker("描画FPS",selection:$fps) {
+                    Text("自動").tag(0)
+                    Text("30 fps").tag(30)
+                    Text("60 fps").tag(60)
+                }
+            }
+        } header: { Text("ピクチャインピクチャ（PiP）") } footer: {
+            Text("PiPボタンで開始します。オフにすると通常のPiPです。自由配置の調整値・NG設定・時刻補正は通常画面と共通です。合成時は電力消費が増えます。")
+        }
+    }
+}
+
+private struct NCOPercent: View {
+    let title: String
+    @Binding var value: Double
+    var maximum = 1.0
+    var minimum = 0.0
+    var body: some View {
+        VStack {
+            HStack { Text(title); Spacer(); Text("\(Int((value * 100).rounded())) %").monospacedDigit() }
+            Slider(value:$value,in:minimum...maximum,step:0.01)
+        }
+    }
+}
+
+private struct NCOModePicker: View {
+    @Binding var mode: NCOPlacementMode
+    var body: some View {
+        Picker("配置モード",selection:$mode) {
+            ForEach(NCOPlacementMode.allCases,id:\.rawValue) { choice in
+                Text(choice.label).tag(choice)
+            }
+        }
+    }
+}
+
 private struct NCODensity: View {
+    @AppStorage("nco.placement") private var mode = NCOPlacementMode.dense
+    @AppStorage("nco.randomness") private var randomness = 0.8
+    @AppStorage("nco.tolerance") private var tolerance = 1.0
+    @AppStorage("nco.coverage") private var coverage = 1.0
     @AppStorage("nco.limit") private var limit = 50
     @AppStorage("nco.overlap") private var overlap = false
     @AppStorage("nco.full") private var full = false
@@ -230,9 +287,20 @@ private struct NCODensity: View {
                 Slider(value: Binding(get: { Double(limit) }, set: { limit = Int($0) }), in: 1...1000, step: 1)
                 Stepper("同時表示 \(limit) 件", value: $limit, in: 1...1000)
             }
-            Toggle("空き行がなくても重ねる", isOn: $overlap).switchTint()
-            Toggle("映像の全高を使う", isOn: $full).switchTint()
-            Stepper("行間 \(Int(spacing)) pt", value: $spacing, in: 0...20, step: 1)
+            NCOModePicker(mode:$mode)
+            if mode == .standard {
+                Toggle("空き行がなくても重ねる", isOn: $overlap).switchTint()
+                Toggle("映像の全高を使う", isOn: $full).switchTint()
+                Stepper("行間 \(Int(spacing)) pt", value: $spacing, in: 0...20, step: 1)
+            } else {
+                NCOPercent(title:"位置のランダム度",value:$randomness)
+                if mode == .chaos {
+                    Text("カオスでは重なりを制限しません。").font(.caption)
+                } else {
+                    NCOPercent(title:"重なり許容度",value:$tolerance)
+                }
+                NCOPercent(title:"画面使用率",value:$coverage)
+            }
             Toggle("再生優先の自動負荷調整", isOn: $adaptive).switchTint()
         } header: {
             Text("表示密度")

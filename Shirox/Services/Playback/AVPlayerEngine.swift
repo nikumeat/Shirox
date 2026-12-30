@@ -127,6 +127,7 @@ final class AVPlayerEngine: PlaybackEngine {
             : AVURLAsset(url: source.url, options: ["AVURLAssetHTTPHeaderFieldsKey": source.headers])
         let item = AVPlayerItem(asset: asset)
         #if os(iOS)
+        item.audioTimePitchAlgorithm = .timeDomain
         // Spatial Audio off: no spatializing at all, not even of a 5.1 track.
         if !AppAudioSession.spatialAudioEnabled {
             item.allowedAudioSpatializationFormats = []

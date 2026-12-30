@@ -157,7 +157,16 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
     /// Over mpv's own picture: shown while it's fed, and until mpv's picture is back under it.
     let displayLayer = AVSampleBufferDisplayLayer()
     private var controller: AVPictureInPictureController?
-    private weak var engine: MPVEngine?
+    private weak var engine: (any PlaybackEngine)?
+    private var composite: NCOPiPVideo?
+    private var report: ((String) -> Void)?
+    private var playbackRate: Float = 1
+    private var request = UUID()
+    private var requestedStart = false
+    private weak var detached: AVPlayerLayer?
+    private var interrupted: String?
+    var busy: Bool { isStarting || isActive }
+    func holds(_ layer: AVPlayerLayer) -> Bool { detached === layer }
     private var timebase: CMTimebase?
     private var possibleObservation: NSKeyValueObservation?
     private var syncTimer: Timer?
@@ -203,49 +212,102 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
         displayLayer.frame = bounds
     }
 
-    func toggle(engine: MPVEngine) {
+    func toggle(engine: any PlaybackEngine, video: NCOPiPVideo? = nil, speed: Float,
+                onFailure: ((String) -> Void)? = nil) {
         if isActive {
             controller?.stopPictureInPicture()
             return
         }
-        guard !isStarting, let controller else { return }
+        guard !isStarting else { return }
+        guard let controller, displayLayer.superlayer != nil else {
+            onFailure?("この環境ではサンプルバッファのPiPが利用できません。")
+            return
+        }
+        let session = UUID()
+        request = session
         self.engine = engine
+        playbackRate = speed > 0 ? speed : 1
+        report = onFailure
+        composite = video
+        interrupted = nil
         isStarting = true
+        requestedStart = false
         hasFrame = false
         syncTimebase()
         let layer = displayLayer
         let timebase = timebase
         layer.isHidden = false
-        let output = engine.beginSoftwareOutput { buffer in
-            Self.enqueue(buffer, on: layer, timebase: timebase)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    let pip = MPVPictureInPicture.shared
-                    guard !pip.hasFrame else { return }
-                    pip.hasFrame = true
-                    pip.startIfReady()
+        if let mpv = engine as? MPVEngine {
+            let input = video?.input
+            let output = mpv.beginSoftwareOutput { buffer in
+                if let input {
+                    input.push(buffer)
+                } else {
+                    Self.enqueue(buffer,on:layer,timebase:timebase)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated { MPVPictureInPicture.shared.receivedFrame(session) }
+                    }
                 }
             }
+            guard let output else {
+                fail("MPVのソフトウェア映像出力を開始できませんでした。")
+                return
+            }
+            output.setMaxWidth(video == nil ? UIScreen.main.nativeBounds.width : 960)
         }
-        guard let output else {
-            Logger.shared.log("[PiP] mpv's software renderer didn't start", type: "Error")
-            isStarting = false
-            layer.isHidden = true
-            return
+        if let video {
+            video.start(deliver:{ [weak self] buffer in
+                guard let self, self.request == session else { return }
+                Self.enqueue(buffer,on:layer,timebase:timebase)
+                self.receivedFrame(session)
+            },failed:{ [weak self] message in
+                guard let self, self.request == session else { return }
+                self.fail(message)
+            })
+            guard isStarting else { return }
         }
-        // Until Picture in Picture says how big its window is: the screen's width in pixels.
-        output.setMaxWidth(UIScreen.main.nativeBounds.width)
-        possibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { _, _ in
+        possibleObservation = controller.observe(\.isPictureInPicturePossible, options:[.initial,.new]) { _,_ in
             DispatchQueue.main.async { MainActor.assumeIsolated { MPVPictureInPicture.shared.startIfReady() } }
         }
         startSyncTimer()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
-            MainActor.assumeIsolated {
-                let pip = MPVPictureInPicture.shared
-                guard pip.isStarting else { return }
-                Logger.shared.log("[PiP] Didn't start within 6 s; back to Metal", type: "Error")
-                pip.finish()
+        DispatchQueue.main.asyncAfter(deadline:.now() + 8) { [weak self] in
+            guard let self, self.request == session, self.isStarting else { return }
+            self.fail(self.hasFrame ? "iOSがPiPの開始を許可しませんでした。" :
+                      "この再生方式で映像フレームを取得できませんでした。再生中にお試しください。")
+        }
+    }
+
+    private func receivedFrame(_ session: UUID) {
+        guard session == request, !hasFrame else { return }
+        hasFrame = true
+        startIfReady()
+    }
+
+    private func fail(_ message: String) {
+        if isActive {
+            guard interrupted == nil else { return }
+            interrupted = message
+            if UIApplication.shared.applicationState == .active {
+                PlayerPresenter.shared.restorePlayerFromPictureInPicture { [weak self] _ in
+                    self?.controller?.stopPictureInPicture()
+                }
+            } else {
+                // Don't close the retained player while backgrounded. Restore the
+                // UI and offer native PiP as soon as foreground presentation is legal.
+                NotificationCenter.default.addObserver(self,selector:#selector(resumeAfterFailure),
+                    name:UIApplication.didBecomeActiveNotification,object:nil)
             }
+            return
+        }
+        let notify = report
+        finish()
+        notify?(message)
+    }
+
+    @objc private func resumeAfterFailure() {
+        guard isActive, interrupted != nil else { return }
+        PlayerPresenter.shared.restorePlayerFromPictureInPicture { [weak self] _ in
+            self?.controller?.stopPictureInPicture()
         }
     }
 
@@ -256,13 +318,20 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
     }
 
     private func startIfReady() {
-        guard isStarting, hasFrame, let controller, controller.isPictureInPicturePossible else { return }
+        guard isStarting, !requestedStart, hasFrame, let controller, controller.isPictureInPicturePossible else { return }
+        requestedStart = true
         possibleObservation = nil
         controller.startPictureInPicture()
     }
 
     /// Back to Metal, whatever state Picture in Picture got to.
     private func finish() {
+        NotificationCenter.default.removeObserver(self,name:UIApplication.didBecomeActiveNotification,object:nil)
+        request = UUID()
+        composite?.stop()
+        composite = nil
+        report = nil
+        restoreVideoLayer()
         isStarting = false
         isActive = false
         possibleObservation = nil
@@ -273,9 +342,16 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
 
     /// mpv back on Metal, and this layer gone once mpv's picture is back under it: gone at once,
     /// it showed whatever the Metal layer last held — a flash of an old frame, or black.
+    private func restoreVideoLayer() {
+        if let detached, let av = engine as? AVPlayerEngine {
+            detached.player = av.player
+        }
+        detached = nil
+    }
+
     private func returnToMetal() {
         guard !isReturning else { return }
-        guard let engine, engine.softwareOutput != nil else {
+        guard let engine = engine as? MPVEngine, engine.softwareOutput != nil else {
             hideLayer()
             return
         }
@@ -302,7 +378,7 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
     private func syncTimebase() {
         guard let timebase, let engine else { return }
         CMTimebaseSetTime(timebase, time: CMTime(seconds: engine.currentTime, preferredTimescale: 600))
-        CMTimebaseSetRate(timebase, rate: engine.timeControl == .paused ? 0 : Double(engine.rate))
+        CMTimebaseSetRate(timebase, rate: engine.timeControl == .playing ? Double(engine.rate) : 0)
     }
 
     private func startSyncTimer() {
@@ -365,7 +441,7 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                                 setPlaying playing: Bool) {
         MainActor.assumeIsolated {
-            if playing { engine?.play() } else { engine?.pause() }
+            if playing { engine?.rate = playbackRate } else { engine?.pause() }
             syncTimebase()
             pictureInPictureController.invalidatePlaybackState()
         }
@@ -388,7 +464,9 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
                                                 didTransitionToRenderSize newRenderSize: CMVideoDimensions) {
         MainActor.assumeIsolated {
             // Points, not pixels.
-            engine?.softwareOutput?.setMaxWidth(CGFloat(newRenderSize.width) * UIScreen.main.scale)
+            let width = CGFloat(newRenderSize.width) * UIScreen.main.scale
+            composite?.resize(to:width)
+            (engine as? MPVEngine)?.softwareOutput?.setMaxWidth(composite == nil ? width : min(width,1280))
         }
     }
 
@@ -397,7 +475,9 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
                                                 completion completionHandler: @escaping () -> Void) {
         MainActor.assumeIsolated {
             guard let engine else { return completionHandler() }
-            engine.seek(to: engine.currentTime + skipInterval.seconds, precision: .fast) { _ in
+            let target = max(0,min(engine.duration ?? .infinity,engine.currentTime + skipInterval.seconds))
+            composite?.seek()
+            engine.seek(to:target, precision:.fast) { _ in
                 MPVPictureInPicture.shared.syncTimebase()
                 completionHandler()
             }
@@ -410,6 +490,11 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
         MainActor.assumeIsolated {
             isStarting = false
             isActive = true
+            if composite != nil, let av = engine as? AVPlayerEngine,
+               let host = displayLayer.superlayer as? AVPlayerLayer, host.player === av.player {
+                detached = host
+                host.player = nil
+            }
             PlayerPresenter.shared.hidePlayerForPictureInPicture()
         }
     }
@@ -417,20 +502,22 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                                 failedToStartPictureInPictureWithError error: Error) {
         MainActor.assumeIsolated {
-            Logger.shared.log("[PiP] Failed to start: \(error.localizedDescription)", type: "Error")
-            finish()
+            fail("PiPを開始できませんでした（iOSエラー \((error as NSError).code)）。")
         }
     }
 
     /// mpv starts back to Metal as the window starts shrinking back, so its picture is there by
     /// the time the window has gone.
     nonisolated func pictureInPictureControllerWillStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        MainActor.assumeIsolated { returnToMetal() }
+        MainActor.assumeIsolated { restoreVideoLayer(); returnToMetal() }
     }
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         MainActor.assumeIsolated {
+            let error = interrupted
+            let notify = report
             finish()
+            if let error { notify?(error) }
             PlayerPresenter.shared.pictureInPictureDidStop()
         }
     }
