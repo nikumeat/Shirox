@@ -130,6 +130,44 @@ struct Tests {
             _ = try NCOClient.json(Data(#"{"meta":{"status":400,"errorCode":"UNTRUSTED"}} "#.utf8))
             fatalError("API failure accepted")
         } catch NCOError.service(let code) { precondition(!code.contains("UNTRUSTED")) }
+        // Archive transactions and JSON interchange. Use tiny fixtures for invariants only.
+        let dbURL = dir.appendingPathComponent("history.sqlite")
+        let db = try NCOArchive(dbURL)
+        let rawJSON = #"[{"fork":"comment-zouryou","comments":[{"id":"101","body":"A\"B","userId":"a","vposMs":1210,"commands":["ue","red"]},{"id":"102","body":"A\"B","userId":"b","vposMs":1210}]},{"comments":[{"id":"103","body":"C","vposMs":1250}],"fork":"owner"}]"#
+        let (read, saved) = try db.loadJSON(Data(rawJSON.utf8),source:"JSON",excluding:["101"])
+        precondition(read == 3 && saved == 2)
+        let (_, again) = try db.loadJSON(Data(rawJSON.utf8),source:"JSON",excluding:["101"])
+        precondition(again == 0)
+        let window = try db.window(time:1,shifts:[:],easy:true)
+        precondition(window.count == 2 && window[1].id == "nv:owner:103")
+        let broken = #"[{"id":"104","body":"X","vposMs":9},{"commands":["ue"]}]"#
+        do {
+            _ = try db.loadJSON(Data(broken.utf8),source:"JSON",excluding:[])
+            fatalError("invalid import accepted")
+        } catch {}
+        let clean = try NCOArchive(dbURL).info()
+        precondition(clean.total == 2)
+        let target = NCOThread(["id":"123","fork":"main"])!
+        let pageData = #"{"data":{"threads":[{"id":"123","fork":"main","comments":[{"id":"105","no":90,"body":"A","userId":"u","vposMs":1200,"postedAt":"2023-01-01T00:00:00+09:00"},{"id":"106","no":91,"body":"A","userId":"w","vposMs":1200,"postedAt":"2023-01-01T01:00:00+09:00"}]}]}}"#
+        let historyPage = try NCOHistoryPage(Data(pageData.utf8),target:target,when:1800000000)
+        precondition(historyPage.next == 1672498800)
+        for quota in [1,10] {
+            let n = try db.append(source:"so1",excluding:[],limit:quota,checkpoint:("123",1800000000,historyPage.next)) { emit in
+                for post in historyPage.posts { try emit(post) }
+            }
+            let resume = try NCOArchive(dbURL).cursor("123")
+            precondition(n == 1 && resume == (quota == 1 ? 1800000000 : historyPage.next))
+        }
+        let exported = dir.appendingPathComponent("comments.json")
+        let total = try db.export(exported,base:[],sources:["so1"])
+        let dest = try NCOArchive(dir.appendingPathComponent("restored.sqlite"))
+        let (_, restored) = try dest.loadJSON(Data(contentsOf:exported),source:"JSON",excluding:[])
+        precondition(total == 4 && restored == total)
+        let (_, v1Rows) = try dest.loadJSON(Data(pageData.utf8),source:"JSON",excluding:[])
+        precondition(v1Rows == 0)
+        let plain = #"[{"id":"107","vposMs":20,"body":"AB"}]"#
+        let (_, simple) = try dest.loadJSON(Data(plain.utf8),source:"JSON",excluding:[])
+        precondition(simple == 1)
         print("NCOverlay tests passed")
     }
 }

@@ -53,7 +53,10 @@ struct NCOSettings: View {
                 Text("再生中は吹き出しをタップして表示切替、長押しで検索・設定。自動取得は作品情報をAniListと取得元に送信します。一致しない時は「保存と検索」で候補を選択してください。")
             }
             NCOAmountControls()
-            if let episode { NCOEpisodeControls(episode: episode).id(episode.key) }
+            if let episode {
+                NCOBoostControls(episode: episode).id("boost-" + episode.key)
+                NCOEpisodeControls(episode: episode).id(episode.key)
+            }
             NCODensity()
             Section("表示") {
                 slider("透明度", $opacity, 0.1...1)
@@ -101,14 +104,17 @@ struct NCOSettings: View {
 
 private struct NCOAmountControls: View {
     @AppStorage("nco.amount") private var amount = 30000
+    @AppStorage("nco.boost") private var boost = false
     @AppStorage("nco.easy") private var easy = true
     @AppStorage("nco.mix") private var mix = true
     @AppStorage("nco.editions") private var editions = false
 
     var body: some View {
         Section {
+            Toggle("コメント増量モード", isOn:$boost).switchTint()
+            NCOLoginControls()
             Picker("取得上限（1話合計）", selection: $amount) {
-                ForEach([1000, 5000, 10000, 30000, 50000, 100000], id: \.self) { n in
+                ForEach([1000, 5000, 10000, 30000, 50000, 100000, 300000, 500000], id: \.self) { n in
                     Text("\(n) 件").tag(n)
                 }
                 Text("取得可能な全件").tag(0)
@@ -120,7 +126,7 @@ private struct NCOAmountControls: View {
                 if editions { Text("リミックス版では声優や場面のタイミングが異なる場合があります。").font(.caption) }
             }
         } footer: {
-            Text("変更後は再取得してください。合成時は同じ話の別配信版とnicologの単話上映会も検索します。更新は保存分を残し、上限まで差分を追加します。番組表の実況とニコ生XMLは手動で追加できます。権限・通信・メモリの制限で上限未満になる場合があります。全件でも端末保護のため最大20万件です。")
+            Text("増量モードは自動取得や動画の保存時にも適用します。通常保存は最大20万件、増量分は別に保存します。上限を下げても既存の投稿は削除しません。ログイン後の視聴情報取得はニコニコの履歴に反映される場合があります。")
         }
     }
 }
@@ -271,7 +277,7 @@ private struct NCOEpisodeControls: View {
                 let size = await NCOStore.shared.bytes(episode)
                 tracks = record.tracks
                 reports = record.reports
-                let note = record.legacy ? "旧版の保存分 ・ 再照合が必要です" : "重複除去後の保存件数"
+                let note = record.legacy ? "旧版の保存分 ・ 再照合が必要です" : "通常保存分（増量分は別表示）"
                 saved = "\(note) ・ \(record.count) 件 ・ " + ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
             } else { saved = ""; tracks = []; reports = [] }
             let status = await NCOStore.shared.status(episode)
@@ -392,7 +398,7 @@ private struct NCOEpisodeControls: View {
                 if episode.duration == nil { target = await NCODownloads.measured(episode) }
                 let record = try await NCOStore.shared.refresh(target, source: source, selection: candidate,
                                                                latest: latest, rematch: rematch, xml: xml)
-                message = "新規 \(record.added) 件 ・ 累計 \(record.count) 件を保存しました"
+                message = "通常分の新規 \(record.added) 件 ・ 累計 \(record.count) 件を保存しました"
                 results = []
                 revision += 1
             } catch {

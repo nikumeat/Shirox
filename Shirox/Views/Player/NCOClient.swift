@@ -87,6 +87,7 @@ struct NCOFetchOptions {
     var easy = true
     var mix = false
     var editions = false
+    var boost = false
     var requested: Int { limit > 0 ? limit : Int.max }
     var ceiling: Int { min(requested, 200000) }
     static var preferences: Self {
@@ -94,7 +95,8 @@ struct NCOFetchOptions {
         return Self(limit: prefs.object(forKey: "nco.amount") as? Int ?? 30000,
                     easy: prefs.object(forKey: "nco.easy") as? Bool ?? true,
                     mix: prefs.object(forKey: "nco.mix") as? Bool ?? true,
-                    editions: prefs.bool(forKey: "nco.editions"))
+                    editions: prefs.bool(forKey: "nco.editions"),
+                    boost: prefs.bool(forKey: "nco.boost"))
     }
 }
 
@@ -105,7 +107,7 @@ struct NCOFetch {
     var received: Int?
 }
 
-private actor NCOPacer {
+actor NCOPacer {
     static let shared = NCOPacer()
     private var next = Date.distantPast
     private var blocked: [String: Date] = [:]
@@ -389,6 +391,7 @@ enum NCOClient {
                 else if added.count > remaining { result.notice = "取得上限に到達" }
                 break
             }
+            guard candidate.when != nil else { break } // Background history runs via the resumable per-thread loader.
             // nco-utils paginates only the largest main thread. A missing permission, repeated
             // cursor or duplicate-only response ends pagination. No fallback to another video.
             let main = threads.filter { string($0["fork"]) == "main" }.max {

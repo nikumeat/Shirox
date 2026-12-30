@@ -159,8 +159,10 @@ struct NCORecord: Codable {
 // Disk and JSON work stay off the main actor. No tokens, URLs with signatures or playback files are stored.
 actor NCOStore {
     static let shared = NCOStore()
-    private let root: URL
-    private var pending: [String: UUID] = [:]
+    let root: URL
+    var progress: [String:NCOProgress] = [:]
+    var halted = Set<UUID>()
+    var pending: [String: UUID] = [:]
 
     init(directory: URL? = nil) {
         root = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -177,7 +179,7 @@ actor NCOStore {
     }
 
     func bytes(_ episode: NCOEpisode? = nil) -> Int64 {
-        let files = episode.map { [file($0)] } ?? ((try? FileManager.default.contentsOfDirectory(
+        let files = episode.map { [file($0), archiveURL($0)] } ?? ((try? FileManager.default.contentsOfDirectory(
             at: root, includingPropertiesForKeys: [.fileSizeKey])) ?? [])
         return files.reduce(Int64(0)) { total, url in
             total + Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
@@ -188,8 +190,10 @@ actor NCOStore {
         pending[episode.key] = nil
         suggestions[episode.key] = nil
         messages[episode.key] = nil
-        let url = file(episode)
-        if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+        progress[episode.key] = nil
+        for url in [file(episode), archiveURL(episode)] where FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
     }
 
     private var nativeTitles: [Int: String] = [:]
@@ -246,9 +250,17 @@ actor NCOStore {
                  latest: Bool = false, rematch: Bool = false, options: NCOFetchOptions = .preferences,
                  xml: Data? = nil) async throws -> NCORecord {
         try Task.checkCancellation()
+        if progress[episode.key]?.running == true { throw NCOError.service("この話の増量処理が進行中です") }
         let ticket = UUID()
         pending[episode.key] = ticket
-        defer { if pending[episode.key] == ticket { pending[episode.key] = nil } }
+        defer {
+            if pending[episode.key] == ticket {
+                pending[episode.key] = nil
+                progress[episode.key]?.running = false
+            }
+            halted.remove(ticket)
+        }
+        if options.boost { progress[episode.key] = NCOProgress(message: "配信版を照合中", running: true) }
         let old = read(episode)
         let target = await query(episode)
         let reuse = !rematch && old?.legacy == false
@@ -363,9 +375,13 @@ actor NCOStore {
             try save(record, for: episode)
             suggestions[episode.key] = nil
             messages[episode.key] = nil
+            if options.boost {
+                await extend(episode, record: record, options: options, ticket: ticket)
+            }
             return record
         } catch {
             if pending[episode.key] == ticket && !Task.isCancelled {
+                if options.boost { progress[episode.key]?.message = "取得停止 ・ " + error.localizedDescription }
                 if suggestions.count >= 12 { suggestions.removeAll() }
                 if messages.count >= 100 { messages.removeAll() }
                 messages[episode.key] = (selection?.source ?? (reuse ? old?.candidate.source : nil) ?? source).rawValue + " ・ " + error.localizedDescription
@@ -378,6 +394,10 @@ actor NCOStore {
     func save(_ record: NCORecord, for episode: NCOEpisode) throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try JSONEncoder().encode(record).write(to: file(episode), options: .atomic)
+        let database = archiveURL(episode)
+        if FileManager.default.fileExists(atPath: database.path) {
+            try NCOArchive(database).removeDuplicates(record.tracks.flatMap(\.rows))
+        }
     }
 }
 
@@ -413,7 +433,8 @@ enum NCODownloads {
         let source = NCOSource(rawValue: prefs.string(forKey: "nco.source") ?? "") ?? .video
         Task {
             let measuredEpisode = await measured(episode)
-            guard await NCOStore.shared.read(episode) == nil,
+            let cached = await NCOStore.shared.read(episode)
+            guard cached == nil || NCOFetchOptions.preferences.boost,
                   DownloadManager.shared.items.contains(where: { $0.id == item.id }) else { return }
             _ = try? await NCOStore.shared.refresh(measuredEpisode, source: source)
         }

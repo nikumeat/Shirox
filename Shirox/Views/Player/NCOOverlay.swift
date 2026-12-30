@@ -41,6 +41,7 @@ struct NCOOverlay: View {
     @State private var record: NCORecord?
     @State private var rows: [NCOComment] = []
     @State private var generation = UUID()
+    @State private var archiveRevision = 0
 
     init(episode: NCOEpisode, engine: any PlaybackEngine, filled: Bool) {
         self.episode = episode
@@ -87,7 +88,24 @@ struct NCOOverlay: View {
             }
             if episode.duration == nil { try? await Task.sleep(nanoseconds: 2_000_000_000) }
             guard !Task.isCancelled else { return }
+            let monitor = Task {
+                guard NCOFetchOptions.preferences.boost else { return }
+                var pages = -1
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    let state = await store.state(episode)
+                    guard state.running else { return }
+                    if state.total > 0 && (pages < 0 || state.pages - pages >= 10) {
+                        if pages < 0 { record = await store.read(episode) }
+                        pages = state.pages
+                        archiveRevision += 1
+                    }
+                }
+            }
+            defer { monitor.cancel() }
             if let fresh = try? await store.refresh(episode, source: source, rematch: recheck), !Task.isCancelled {
+                archiveRevision += 1
                 record = fresh
             } else if !Task.isCancelled, record == nil {
                 let status = await store.status(episode)
@@ -98,12 +116,49 @@ struct NCOOverlay: View {
                 }
             }
         }
-        .task(id: FilterKey(date: record?.saved, words: words, users: users, revision: shiftRevision, easy: easy)) {
-            let filtered = await Self.filter(record, episode, easy, words, users)
+        .task(id: FilterKey(date: record?.saved, words: words, users: users, revision: shiftRevision,
+                            easy: easy, refresh: revision, archive: archiveRevision, enabled: enabled)) {
+            guard enabled else { rows = []; return }
+            let saved = record
+            let filtered = await Self.filter(saved, episode, easy, words, users)
             guard !Task.isCancelled else { return }
             rows = filtered
             generation = UUID()
+            let store = NCOStore.shared
+            let info = await store.archiveInfo(episode)
+            guard info.total > 0 else { return }
+            let url = await store.archiveURL(episode)
+            var shifts: [String: Double] = [:]
+            if saved == nil { for key in info.sources.keys { shifts[key] = 0 } }
+            for track in saved?.tracks ?? [] where track.inactive != true {
+                let old = "nco.offset." + episode.key + "." + track.candidate.source.rawValue
+                let prefs = UserDefaults.standard
+                let shift = prefs.object(forKey: track.offsetKey(episode)) as? Int ?? prefs.integer(forKey:old)
+                shifts[track.candidate.id] = Double(shift) / 10
+            }
+            var center = -Double.infinity
+            while !Task.isCancelled {
+                let t = engine.currentTime - Double(delay + seriesDelay) / 10
+                if t.isFinite && abs(t) < 1000000 && (t < center - 3 || t > center + 24) {
+                    center = t
+                    let window = await Self.window(url, t, shifts, easy, words, users, filtered)
+                    guard !Task.isCancelled else { return }
+                    rows = window
+                    generation = UUID()
+                }
+                try? await Task.sleep(nanoseconds:250_000_000)
+            }
         }
+    }
+
+    nonisolated private static func window(_ url: URL, _ t: Double, _ shifts: [String:Double], _ easy: Bool,
+                                            _ words: String, _ users: String, _ base: [NCOComment]) async -> [NCOComment] {
+        guard FileManager.default.fileExists(atPath:url.path),
+              let extra = try? NCOArchive(url).window(time:t,shifts:shifts,easy:easy) else { return base }
+        let segment = base[base.firstIndex(atOrAfter:t-24)..<base.firstIndex(atOrAfter:t+38)]
+        var ids = Set(segment.map(\.postKey))
+        let unique = extra.filter { ids.insert($0.postKey).inserted }
+        return (Array(segment) + unique.filtered(words: words, users: users)).sorted { ($0.time,$0.id) < ($1.time,$1.id) }
     }
 
     private struct FilterKey: Equatable {
@@ -112,6 +167,9 @@ struct NCOOverlay: View {
         let users: String
         let revision: Int
         let easy: Bool
+        let refresh: Int
+        let archive: Int
+        let enabled: Bool
     }
 
     nonisolated private static func filter(_ record: NCORecord?, _ episode: NCOEpisode, _ easy: Bool, _ words: String, _ users: String) async -> [NCOComment] {
