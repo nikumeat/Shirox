@@ -62,11 +62,12 @@ struct NCOLanes {
         overflow = 0
     }
 
-    mutating func place(_ path: NCOTrajectory, screen: Double, span: Int, overlap: Bool) -> Int? {
+    mutating func place(_ path: NCOTrajectory, screen: Double, span: Int, overlap: Bool, maxOffset: Int? = nil) -> Int? {
         let height = min(slots.count, max(span, 1))
         let last = slots.count - height
         let reverse = path.placement == .bottom
-        for index in 0...last {
+        let bound = min(last,maxOffset ?? last)
+        for index in 0...bound {
             let start = reverse ? last - index : index
             let range = start..<(start + height)
             if range.allSatisfy({ i in
@@ -74,13 +75,13 @@ struct NCOLanes {
                 return path.canFollow(old, screen: screen)
             }) {
                 for i in range { slots[i] = path }
-                return start
+                return maxOffset == nil ? start : index
             }
         }
         guard overlap else { return nil }
-        let slot = overflow % (last + 1)
+        let slot = overflow % (bound + 1)
         overflow += 1
-        return reverse ? last - slot : slot
+        return reverse && maxOffset == nil ? last - slot : slot
     }
 }
 

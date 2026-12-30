@@ -5,6 +5,10 @@ struct Tests {
     static func main() async throws {
         testV5Policies()
         testV6Placement()
+        testV7Ranges()
+        #if os(macOS)
+        await testV7Library()
+        #endif
         let name = "テスト！"
         for title in ["テスト! 第０１話", "テスト！ #1", "テスト！ 1話（29話）上映会.xml"] {
             precondition(NCOCandidate(id: "", title: title).matches(title: name, episode: 1))
@@ -297,3 +301,53 @@ private func testV6Placement() {
         precondition(clock.sample(media:7,now:10.5,rate:1.75,playing:true) == 7 && clock.jumped)
     }
 }
+
+private func testV7Ranges() {
+    for mode in NCOPlacementMode.allCases where mode != .pc {
+        for cmd in ["ue","shita"] {
+            var layout = NCOPlacement()
+            layout.reset(height:500,pitch:25)
+            let rows = (0..<50).map { NCOComment(id:String($0),time:1,body:"配置",user:"",commands:[cmd]) }
+            let path = NCOTrajectory(start:1,duration:3,width:80,placement:rows[0].placement)
+            var style = NCOPlacementStyle(mode:mode,upper:0,lower:0,fixedOverlap:false)
+            func place(_ index:Int) -> Double? {
+                layout.y(index:index,rows:rows,path:path,height:25,screen:800,area:500,pitch:25,overlap:true,style:style)
+            }
+            precondition(place(0) == nil)
+            style.upper = 0.8
+            style.lower = 0.8
+            let y = rows.indices.compactMap { place($0) }.sorted()
+            precondition(!y.isEmpty && y.count < rows.count)
+            precondition(y.allSatisfy { cmd == "ue" ? $0 <= 375 : $0 >= 100 })
+            for (a,b) in zip(y,y.dropFirst()) { precondition(b-a >= 24.999) }
+        }
+    }
+}
+
+#if os(macOS)
+private func testV7Library() async {
+    let planner = NCOPCPlanner(directory:URL(fileURLWithPath:"Shirox/Resources",isDirectory:true))
+    // Layout fixtures only. Never saved as posts or included in the application.
+    let options = NCOPCOptions()
+    var rows: [NCOComment] = []
+    for command in ["ue","shita"] {
+        for i in 0..<12 {
+            rows.append(NCOComment(id:"\(command)\(i)",time:5,body:"配置試験 \(i)",user:"",commands:[command,"red"]))
+        }
+    }
+    rows.append(NCOComment(id:"wide",time:5,body:"日本語\n複数行",user:"",commands:["full","big"]))
+    guard let plan = await planner.plan(rows,options) else { fatalError("JavaScriptCore layout failed") }
+    precondition(plan.sprites.count == rows.count)
+    let top = plan.sprites.filter { $0.index < 12 }
+    let bottom = plan.sprites.filter { $0.index >= 12 && $0.index < 24 }
+    precondition(top.contains { $0.y > 540 } && bottom.contains { $0.y < 540 })
+    precondition(top[0].y == 0 && abs(bottom[0].y + bottom[0].height - 1080) < 0.01)
+    precondition(top[0].position(tick:799,speed:1,mask:0) != nil)
+    precondition(top[0].position(tick:800,speed:1,mask:0) == nil)
+    let wide = plan.sprites.first { $0.index == 24 }!
+    precondition(wide.dx < 0 && wide.runs.count == 2)
+    precondition(NCOPCPaint.image(wide,options,1) != nil)
+    precondition(NCOPCPaint.image(top[0],options,0.5) != nil)
+    print("v7 JavaScriptCore/CoreText 25 fixtures passed")
+}
+#endif

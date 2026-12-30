@@ -1,9 +1,10 @@
 import Foundation
 
 enum NCOPlacementMode: Int, CaseIterable {
-    case standard, random, dense, chaos
+    case standard, random, dense, chaos, pc
     var label: String {
         switch self {
+        case .pc: return "PC版コメント増量準拠"
         case .standard: return "標準"
         case .random: return "ランダム"
         case .dense: return "高密度"
@@ -17,6 +18,9 @@ struct NCOPlacementStyle: Equatable {
     var randomness = 0.8
     var tolerance = 1.0
     var coverage = 1.0
+    var upper = 0.22
+    var lower = 0.22
+    var fixedOverlap = true
 
     func area(_ height: Double, full: Bool) -> Double {
         height * (mode == .standard ? (full ? 1 : 0.84) : min(1,max(0,coverage)))
@@ -88,8 +92,6 @@ struct NCOPlacement {
                 fraction -= floor(fraction)
                 if style.mode == .chaos { fraction = (fraction + u * 0.731).truncatingRemainder(dividingBy:1) }
             }
-            if group == 1 { fraction *= 0.22 }
-            if group == 2 { fraction = 1 - fraction * 0.22 }
             planned.append(fraction)
         }
     }
@@ -98,23 +100,32 @@ struct NCOPlacement {
                     screen: Double, area: Double, pitch: Double, overlap: Bool,
                     style: NCOPlacementStyle) -> Double? {
         guard area > 0, height > 0, height <= area, rows.indices.contains(index) else { return nil }
-        let range = area - height
+        let fixed = path.placement != .scroll
+        let fraction = path.placement == .top ? style.upper : style.lower
+        let band = fixed ? area * max(0,min(1,fraction)) : area
+        guard band > 0, style.mode != .pc else { return nil }
+        let range = max(0,band - height)
+        func origin(_ offset: Double) -> Double {
+            path.placement == .bottom ? area - height - offset : offset
+        }
         if style.mode == .standard {
             let span = Int(ceil(height / pitch))
-            guard let lane = lanes.place(path,screen:screen,span:span,overlap:overlap) else { return nil }
-            return min(range,Double(lane) * pitch)
+            guard let lane = lanes.place(path,screen:screen,span:span,overlap:fixed ? style.fixedOverlap : overlap,
+                                         maxOffset:fixed ? Int(range / pitch) : nil) else { return nil }
+            return origin(min(range,Double(lane) * pitch))
         }
         if first < 0 || index < first || index >= first + planned.count {
             let start = rows.firstIndex(atOrAfter:floor(rows[index].time))
             plan(rows:rows,start:start + ((index - start) / 128) * 128,style:style)
         }
-        let coordinate = min(range,max(0,planned[index - first] * range))
-        if style.mode == .chaos || style.tolerance >= 1 { return coordinate }
+        let coordinate = origin(min(range,max(0,planned[index - first] * range)))
+        let tolerance = fixed ? (style.fixedOverlap ? 1 : 0) : style.tolerance
+        if (!fixed && style.mode == .chaos) || tolerance >= 1 { return coordinate }
         // A tighter tolerance may omit a post, but cannot change its chosen height.
         occupied.removeAll { $0.path.start + $0.path.duration <= path.start }
         for previous in occupied {
             let shared = min(coordinate + height,previous.y + previous.height) - max(coordinate,previous.y)
-            if shared > max(0,style.tolerance) * min(height,previous.height),
+            if shared > max(0,tolerance) * min(height,previous.height),
                !path.canFollow(previous.path,screen:screen) { return nil }
         }
         occupied.append(Footprint(path:path,y:coordinate,height:height))

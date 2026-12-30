@@ -31,7 +31,7 @@ import Foundation
             }
         }
         print("peak concurrent",peak,"at",timestamp)
-        for mode in NCOPlacementMode.allCases {
+        for mode in NCOPlacementMode.allCases where mode != .pc {
             let style = NCOPlacementStyle(mode:mode)
             func replay(_ center: Double, _ seconds: Double) throws -> [String:Double] {
                 let rows = try db.window(time:center,shifts:[:],easy:true).sorted { ($0.time,$0.id) < ($1.time,$1.id) }

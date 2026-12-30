@@ -203,6 +203,8 @@ private struct NCODisplayControls: View {
 }
 
 private struct NCOPiPControls: View {
+    @AppStorage("nco.pip.inherit") private var inherit = true
+    @AppStorage("nco.pip.auto") private var autoPiP = true
     @AppStorage("nco.pip.enabled") private var enabled = true
     @AppStorage("nco.pip.scale") private var scale = 1.0
     @AppStorage("nco.pip.opacity") private var opacity = 0.92
@@ -213,11 +215,15 @@ private struct NCOPiPControls: View {
         Section {
             Toggle("PiPにコメントを合成",isOn:$enabled).switchTint()
             if enabled {
-                NCOPercent(title:"文字サイズ",value:$scale,maximum:2,minimum:0.5)
-                NCOPercent(title:"透明度",value:$opacity)
-                Stepper("同時表示 \(limit) 件",value:$limit,in:1...1000)
-                Slider(value:Binding(get:{Double(limit)},set:{limit = Int($0)}),in:1...1000,step:1)
-                NCOModePicker(mode:$mode)
+                Toggle("自動コメント付きPiP",isOn:$autoPiP).switchTint()
+                Toggle("通常再生のコメント設定を引き継ぐ",isOn:$inherit).switchTint()
+                if !inherit {
+                    NCOPercent(title:"文字サイズ",value:$scale,maximum:2,minimum:0.5)
+                    NCOPercent(title:"透明度",value:$opacity)
+                    Stepper("同時表示 \(limit) 件",value:$limit,in:1...1000)
+                    Slider(value:Binding(get:{Double(limit)},set:{limit = Int($0)}),in:1...1000,step:1)
+                    NCOModePicker(mode:$mode)
+                }
                 Picker("描画FPS",selection:$fps) {
                     Text("自動").tag(0)
                     Text("30 fps").tag(30)
@@ -225,7 +231,7 @@ private struct NCOPiPControls: View {
                 }
             }
         } header: { Text("ピクチャインピクチャ（PiP）") } footer: {
-            Text("PiPボタンで開始します。オフにすると通常のPiPです。自由配置の調整値・NG設定・時刻補正は通常画面と共通です。合成時は電力消費が増えます。")
+            Text("自動開始にはiOSの「ピクチャインピクチャを自動的に開始」も有効にしてください。合成の準備中は電力消費が増えます。PiPのFPSは独立設定です。")
         }
     }
 }
@@ -247,7 +253,7 @@ private struct NCOModePicker: View {
     @Binding var mode: NCOPlacementMode
     var body: some View {
         Picker("配置モード",selection:$mode) {
-            ForEach(NCOPlacementMode.allCases,id:\.rawValue) { choice in
+            ForEach([NCOPlacementMode.pc,.standard,.random,.dense,.chaos],id:\.rawValue) { choice in
                 Text(choice.label).tag(choice)
             }
         }
@@ -255,7 +261,13 @@ private struct NCOModePicker: View {
 }
 
 private struct NCODensity: View {
-    @AppStorage("nco.placement") private var mode = NCOPlacementMode.dense
+    @AppStorage("nco.v7.placement") private var mode = NCOPlacementMode.pc
+    @AppStorage("nco.upper") private var upper = 0.22
+    @AppStorage("nco.lower") private var lower = 0.22
+    @AppStorage("nco.fixedOverlap") private var fixedOverlap = true
+    @AppStorage("nco.bars") private var bars = false
+    @AppStorage("nco.keepCA") private var keepCA = false
+    @AppStorage("nco.stroke") private var stroke = 0.35
     @AppStorage("nco.randomness") private var randomness = 0.8
     @AppStorage("nco.tolerance") private var tolerance = 1.0
     @AppStorage("nco.coverage") private var coverage = 1.0
@@ -288,11 +300,21 @@ private struct NCODensity: View {
                 Stepper("同時表示 \(limit) 件", value: $limit, in: 1...1000)
             }
             NCOModePicker(mode:$mode)
+            if mode == .pc {
+                Toggle("コメントアートを保持（keepCA）",isOn:$keepCA).switchTint()
+                NCOPercent(title:"PC版の縁取り濃度",value:$stroke)
+            } else {
+                Toggle("黒帯を含む画面全体に表示",isOn:$bars).switchTint()
+                Text(bars ? "画面全体" : "動画領域のみ").font(.caption)
+                NCOPercent(title:"上固定の使用範囲",value:$upper)
+                NCOPercent(title:"下固定の使用範囲",value:$lower)
+                Toggle("上下固定コメントの重なりを許可",isOn:$fixedOverlap).switchTint()
+            }
             if mode == .standard {
                 Toggle("空き行がなくても重ねる", isOn: $overlap).switchTint()
                 Toggle("映像の全高を使う", isOn: $full).switchTint()
                 Stepper("行間 \(Int(spacing)) pt", value: $spacing, in: 0...20, step: 1)
-            } else {
+            } else if mode != .pc {
                 NCOPercent(title:"位置のランダム度",value:$randomness)
                 if mode == .chaos {
                     Text("カオスでは重なりを制限しません。").font(.caption)

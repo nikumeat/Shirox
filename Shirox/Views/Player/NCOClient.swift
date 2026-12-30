@@ -13,6 +13,8 @@ struct NCOComment: Codable, Equatable {
     let body: String
     let user: String
     let commands: [String]
+    var postedAt: String? = nil
+    var premium: Bool? = nil
 
     static func normalized(_ comments: [Self]) -> [Self] {
         var seen = Set<String>()
@@ -456,7 +458,8 @@ enum NCOClient {
                 let id = string(row["id"])
                 let key = id.isEmpty ? string(thread["id"]) + ":" + string(row["no"]) : id
                 return NCOComment(id: prefix + key, time: ms / 1000,
-                                  body: text, user: string(row["userId"]), commands: row["commands"] as? [String] ?? [])
+                                  body: text, user: string(row["userId"]), commands: row["commands"] as? [String] ?? [],
+                                  postedAt: row["postedAt"] as? String, premium: row["isPremium"] as? Bool)
             }
         }
     }

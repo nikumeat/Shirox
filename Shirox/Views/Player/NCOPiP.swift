@@ -67,6 +67,10 @@ final class NCOPiPVideo {
     private let style: NCOAppearance
     private let opacity: Double
     private let textures = NCOTextures()
+    private let pc = NCOPCScene(pip:true)
+    private var pcRevision = -1
+    private var warming = false
+    private var capturing = false
     private var positions = NCOPlacement()
     private var clock = NCOPlaybackClock()
     private var entries: [Entry] = []
@@ -108,22 +112,28 @@ final class NCOPiPVideo {
         self.subtitleDelay = subtitleDelay
         let prefs = UserDefaults.standard
         func value<T>(_ key:String, _ fallback:T) -> T { prefs.object(forKey:"nco." + key) as? T ?? fallback }
-        opacity = value("pip.opacity",0.92)
-        let placement = NCOPlacementStyle(mode:NCOPlacementMode(rawValue:value("pip.placement",2)) ?? .dense,
+        let inherit = value("pip.inherit",true)
+        opacity = inherit ? value("opacity",0.9) : value("pip.opacity",0.92)
+        let mode = inherit ? value("v7.placement",4) : value("pip.placement",2)
+        let count = inherit ? value("limit",50) : value("pip.limit",80)
+        let scale = inherit ? value("scale",1.0) : value("pip.scale",1.0)
+        let placement = NCOPlacementStyle(mode:NCOPlacementMode(rawValue:mode) ?? .dense,
                                           randomness:value("randomness",0.8),tolerance:value("tolerance",1.0),
-                                          coverage:value("coverage",1.0))
+                                          coverage:value("coverage",1.0),upper:value("upper",0.22),
+                                          lower:value("lower",0.22),fixedOverlap:value("fixedOverlap",true))
         let fps = value("pip.fps",0)
         let hz = min(UIScreen.main.maximumFramesPerSecond, fps == 30 ? 30 : 60)
         let delay = prefs.integer(forKey:episode.delayKey) + prefs.integer(forKey:episode.seriesDelayKey)
-        style = NCOAppearance(scale:value("pip.scale",1.0),speed:value("speed",1.0),limit:min(1000,max(1,value("pip.limit",80))),
+        style = NCOAppearance(scale:scale,speed:value("speed",1.0),limit:min(1000,max(1,count)),
                               delay:Double(delay)/10,filled:false,overlap:value("overlap",false),full:value("full",false),
-                              spacing:value("spacing",3.0),adaptive:value("adaptive",true),quality:3,fps:hz,
+                              spacing:value("spacing",3.0),adaptive:value("adaptive",true),quality:inherit ? value("quality",3) : 3,fps:hz,
                               showFPS:false,font:value("font",0),weight:value("weight",2),outline:value("outline",6.0),
-                              shadow:value("shadow",0.0),placement:placement)
+                              shadow:value("shadow",0.0),placement:placement,keepCA:value("keepCA",false),
+                              stroke:value("stroke",0.35))
         textures.setBudget(16 * 1024 * 1024)
     }
 
-    func start(deliver: @escaping (CVPixelBuffer) -> Void, failed: @escaping (String) -> Void) {
+    func start(warming: Bool, deliver: @escaping (CVPixelBuffer) -> Void, failed: @escaping (String) -> Void) {
         self.deliver = deliver
         self.failed = failed
         if let av = engine as? AVPlayerEngine {
@@ -155,7 +165,16 @@ final class NCOPiPVideo {
             self.reader = result
             self.refreshWindow(at:(self.engine?.currentTime ?? 0) - self.style.delay)
         }
-        let ticker = Timer(timeInterval:1 / Double(max(1,style.fps)),repeats:true) { [weak self] _ in
+        setWarm(warming)
+    }
+
+    func setWarm(_ warm: Bool) {
+        warming = warm
+        timer?.invalidate()
+        lastFrameTime = CACurrentMediaTime()
+        lastRendered = -.infinity
+        lastMedia = -.infinity
+        let ticker = Timer(timeInterval:warm ? 0.8 : 1 / Double(max(1,style.fps)),repeats:true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
         timer = ticker
@@ -181,11 +200,13 @@ final class NCOPiPVideo {
         rows = []
         reader = nil
         textures.clear()
+        pc.reset()
     }
 
     func resize(to width: CGFloat) {
         guard width > 0 else { return }
-        self.width = min(1280,max(320,width))
+        self.width = min(style.quality == 3 ? 1920 : 1280,max(320,width))
+        lastRendered = -.infinity
     }
 
     func seek() {
@@ -206,6 +227,7 @@ final class NCOPiPVideo {
             let batch = await reader.window(t)
             guard let self, !Task.isCancelled else { return }
             self.rows = batch
+            self.pc.reset()
             self.center = t
             self.last = -.infinity
             self.lastRendered = -.infinity
@@ -213,14 +235,57 @@ final class NCOPiPVideo {
         }
     }
 
-    private func tick() {
+    // Keep MPV on Metal during inline playback. The low-rate preview is
+    // in-memory only. Live software output takes over before backgrounding.
+    private func preview(_ mpv: MPVEngine) {
+        guard !capturing, mpv.softwareOutput == nil else { return }
+        capturing = true
+        let token = generation
+        mpv.captureCurrentFrame { [weak self] image in
+            guard let self else { return }
+            guard let image = image?.cgImage, self.warming, token == self.generation else {
+                self.capturing = false
+                return
+            }
+            self.queue.async { [weak self] in
+                let width = 480
+                let height = max(2,min(960,width * image.height / max(1,image.width)))
+                var output: CVPixelBuffer?
+                CVPixelBufferCreate(nil,width,height,kCVPixelFormatType_32BGRA,nil,&output)
+                if let buffer = output, CVPixelBufferLockBaseAddress(buffer,[]) == kCVReturnSuccess {
+                    let flags = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+                    let context = CGContext(data:CVPixelBufferGetBaseAddress(buffer),width:width,height:height,
+                                            bitsPerComponent:8,bytesPerRow:CVPixelBufferGetBytesPerRow(buffer),
+                                            space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:flags)
+                    context?.draw(image,in:CGRect(x:0,y:0,width:width,height:height))
+                    CVPixelBufferUnlockBaseAddress(buffer,[])
+                    if context == nil { output = nil }
+                }
+                let result = output
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.capturing = false
+                    if let result, self.warming, token == self.generation {
+                        self.input.push(result)
+                        self.tick(previewReady:true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func tick(previewReady: Bool = false) {
         guard !processing, let engine, reader != nil else { return }
         let media = engine.currentTime
         guard media.isFinite else { return }
         let now = CACurrentMediaTime()
         let playing = engine.timeControl == .playing
+        if warming, !previewReady, let mpv = engine as? MPVEngine, playing || frame == nil {
+            preview(mpv)
+            return
+        }
         let t = clock.sample(media:media,now:now,rate:Double(engine.rate),playing:playing)
-        if lastMedia.isFinite && (media < lastMedia - 0.1 || media - lastMedia > 0.7) {
+        if lastMedia.isFinite && (media < lastMedia - 0.1 || media - lastMedia > (warming ? 4 : 0.7)) {
             generation += 1
             last = -.infinity
             if !newFrame { frame = nil }
@@ -243,15 +308,16 @@ final class NCOPiPVideo {
                 lastFrameTime = now
             }
         }
-        if playing && lastFrameTime.isFinite && now - lastFrameTime > 4 {
+        if !warming && playing && lastFrameTime.isFinite && now - lastFrameTime > 4 {
             failed?("映像フレームの出力が途切れたため合成を停止しました。")
             return
         }
         guard let source = frame,
-              newFrame || t != lastRendered || cursor < rows.firstIndex(atOrAfter:(t - style.delay).nextUp) else { return }
+              newFrame || t != lastRendered || (style.placement.mode == .pc ? pcRevision != pc.revision : cursor < rows.firstIndex(atOrAfter:(t - style.delay).nextUp)) else { return }
         let w = Double(CVPixelBufferGetWidth(source)), h = Double(CVPixelBufferGetHeight(source))
         guard w > 0, h > 0 else { return }
-        let scale = min(1,width / w,960 / h)
+        let renderWidth = warming ? 480.0 : width
+        let scale = min(1,renderWidth / w,(style.quality == 3 ? 1440.0 : 960.0) / h)
         let size = CGSize(width:max(2,floor(w * scale / 2) * 2),height:max(2,floor(h * scale / 2) * 2))
         let overlays = overlays(at:t,size:size)
         if !newFrame && overlays.isEmpty && !hadOverlays && lastRendered.isFinite { return }
@@ -280,6 +346,40 @@ final class NCOPiPVideo {
 
     private func overlays(at media: Double, size: CGSize) -> [NCOPiPImage] {
         let t = media - style.delay
+        var result: [NCOPiPImage]
+        if style.placement.mode == .pc {
+            let quality = style.quality == 0 ? 0.6 : style.quality == 1 ? 0.85 : 1.0
+            result = pc.parts(rows,at:t,size:size,style:style,resolution:quality,
+                              cap:style.limit,opacity:opacity).map(\.value)
+            pcRevision = pc.revision
+            if size != lastSize { lastSize = size; lastCue = nil }
+        } else {
+            result = customOverlays(at:t,size:size)
+        }
+        if !cues.isEmpty {
+            let time = media + subtitleDelay
+            var lines: [String] = []
+            for cue in cues where cue.start <= time && cue.end >= time && !lines.contains(cue.text) {
+                lines.append(cue.text)
+            }
+            let text = lines.joined(separator:"\n")
+            if text != lastCue {
+                lastCue = text
+                let caption = NCOComment(id:"subtitle",time:time,body:text,user:"",commands:[])
+                cueImage = text.isEmpty ? nil : textures.makeText(caption,style:style,pixelScale:1,
+                    size:max(10,size.height / 16),maxWidth:size.width * 0.95,height:size.height * 0.5)?.cgImage
+            }
+            if let cueImage {
+                let rect = CGRect(x:((size.width - Double(cueImage.width)) / 2).rounded(),
+                                  y:(size.height * 0.94 - Double(cueImage.height)).rounded(),
+                                  width:Double(cueImage.width),height:Double(cueImage.height))
+                result.append(NCOPiPImage(image:cueImage,rect:rect,alpha:1))
+            }
+        }
+        return result
+    }
+
+    private func customOverlays(at t: Double, size: CGSize) -> [NCOPiPImage] {
         let life = 5 / max(0.25,style.speed)
         let fontSize = max(8,size.height / 16 * style.scale)
         let pitch = max(6,ceil(fontSize * 1.65) + style.spacing)
@@ -319,32 +419,68 @@ final class NCOPiPVideo {
             pixelCost += image.width * image.height
         }
         if entries.count == style.limit { cursor = end }
-        var result = entries.map { entry in
+        let result = entries.map { entry in
             let rect = CGRect(x:entry.path.x(at:t,screen:size.width).rounded(),y:entry.y.rounded(),
                               width:Double(entry.image.width),height:Double(entry.image.height))
             return NCOPiPImage(image:entry.image,rect:rect,alpha:opacity)
         }
-        if !cues.isEmpty {
-            let time = media + subtitleDelay
-            var lines: [String] = []
-            for cue in cues where cue.start <= time && cue.end >= time && !lines.contains(cue.text) {
-                lines.append(cue.text)
-            }
-            let text = lines.joined(separator:"\n")
-            if text != lastCue {
-                lastCue = text
-                let caption = NCOComment(id:"subtitle",time:time,body:text,user:"",commands:[])
-                cueImage = text.isEmpty ? nil : textures.makeText(caption,style:style,pixelScale:1,
-                    size:max(10,size.height / 16),maxWidth:size.width * 0.95,height:size.height * 0.5)?.cgImage
-            }
-            if let cueImage {
-                let rect = CGRect(x:((size.width - Double(cueImage.width)) / 2).rounded(),
-                                  y:(size.height * 0.94 - Double(cueImage.height)).rounded(),
-                                  width:Double(cueImage.width),height:Double(cueImage.height))
-                result.append(NCOPiPImage(image:cueImage,rect:rect,alpha:1))
-            }
-        }
         return result
+    }
+}
+#endif
+
+#if os(iOS)
+import SwiftUI
+
+// This lives alongside the episode view, never inside an extension web view.
+// Avoid reopening an archive on each display refresh or while another PiP owns it.
+struct NCOAutoPiP: View {
+    let episode: NCOEpisode
+    let engine: any PlaybackEngine
+    let cues: [SubtitleCue]
+    let subtitleDelay: Double
+    let available: Bool
+    @AppStorage("nco.pip.enabled") private var enabled = true
+    @AppStorage("nco.pip.auto") private var auto = true
+    @AppStorage("nco.pip.inherit") private var inherit = true
+    @AppStorage("nco.pip.scale") private var size = 1.0
+    @AppStorage("nco.pip.opacity") private var alpha = 0.92
+    @AppStorage("nco.pip.limit") private var limit = 80
+    @AppStorage("nco.pip.placement") private var placement = 2
+    @AppStorage("nco.pip.fps") private var fps = 0
+    let style: NCOAppearance
+    let opacity: Double
+    let filters: [String]
+
+    private struct Key: Equatable {
+        let engine: ObjectIdentifier
+        let episode: NCOEpisode
+        let cue: UUID?
+        let offset: Double
+        let active, inherit: Bool
+        let size, alpha, opacity: Double
+        let limit, placement, fps: Int
+        let style: NCOAppearance
+        let filters: [String]
+    }
+
+    var body: some View {
+        let key = Key(engine:ObjectIdentifier(engine),episode:episode,cue:cues.first?.id,offset:subtitleDelay,
+                      active:available && enabled && auto,inherit:inherit,size:size,alpha:alpha,opacity:opacity,
+                      limit:limit,placement:placement,fps:fps,style:style,filters:filters)
+        Color.clear.task(id:key) { @MainActor in
+            let pip = MPVPictureInPicture.shared
+            pip.disarm()
+            guard key.active else { return }
+            try? await Task.sleep(nanoseconds:350_000_000)
+            while !Task.isCancelled {
+                if !pip.ready, UIApplication.shared.applicationState == .active, engine.timeControl == .playing {
+                    let video = NCOPiPVideo(engine:engine,episode:episode,cues:cues,subtitleDelay:subtitleDelay)
+                    pip.prepare(engine:engine,video:video,speed:engine.rate)
+                }
+                try? await Task.sleep(nanoseconds:2_000_000_000)
+            }
+        }.onDisappear { MPVPictureInPicture.shared.disarm() }
     }
 }
 #endif

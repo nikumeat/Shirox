@@ -395,7 +395,9 @@ struct PlayerView: View {
             #if os(iOS)
             if let engine, let context = currentContext, !castManager.isConnected, !mpvOnExternalDisplay {
                 let episode = NCOEpisode(context, duration: duration)
-                NCOOverlay(episode: episode, engine: engine, filled: isFilled)
+                NCOOverlay(episode: episode, engine: engine, filled: isFilled,
+                           cues: subtitleRoute == .cues && subtitleSettings.enabled ? subtitleCues : [],
+                           subtitleDelay: subtitleSettings.delaySeconds)
                     .id(episode.key)
                     .modifier(UprightLift(isOn: liftsPicture))
                     .ignoresSafeArea()
@@ -687,12 +689,14 @@ struct PlayerView: View {
                 isSpeedBoosted = false
                 engine?.rate = isPlaying ? Float(playbackSpeed) : 0
             }
+            MPVPictureInPicture.shared.leavingInline()
             scheduleInactivePause()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             // Stamp the moment we're TRULY backgrounded (home / app switch / lock) — not a
             // transient resign-active like Control Center or a banner. The foreground handler
             // reads this to decide whether we were suspended long enough that the source died.
+            MPVPictureInPicture.shared.leavingInline()
             backgroundedAt = Date()
             // The inactive pause was only meant for an overlay. A slow home swipe can outlast the
             // delay, so undo it.
@@ -709,6 +713,7 @@ struct PlayerView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            MPVPictureInPicture.shared.becameActive()
             inactivePauseTask?.cancel()
             inactivePauseTask = nil
             resumeAfterInactivePause()
@@ -1481,6 +1486,7 @@ struct PlayerView: View {
 
     #if os(iOS)
     private func startNormalPiP() {
+        MPVPictureInPicture.shared.disarm()
         if let mpv = engine as? MPVEngine {
             MPVPictureInPicture.shared.toggle(engine:mpv,speed:Float(playbackSpeed)) { message in
                 pipProblem = message
@@ -4878,10 +4884,32 @@ struct VideoLayerView: UIViewRepresentable {
     let player: AVPlayer
     var pipTrigger: Int = 0
     var videoGravity: AVLayerVideoGravity = .resizeAspect
+    @AppStorage("nco.pip.enabled") private var composite = true
+    @AppStorage("nco.pip.auto") private var automatic = true
+    @AppStorage("nco.on") private var comments = true
+    private var useComposite: Bool { composite && automatic && comments }
+    init(player: AVPlayer,pipTrigger: Int = 0,videoGravity: AVLayerVideoGravity = .resizeAspect) {
+        self.player = player
+        self.pipTrigger = pipTrigger
+        self.videoGravity = videoGravity
+    }
 
     class Coordinator: NSObject, AVPictureInPictureControllerDelegate, @unchecked Sendable {
         var pipController: AVPictureInPictureController?
         var lastPipTrigger: Int = 0
+        var manualNative = false
+        var possible: NSKeyValueObservation?
+        @MainActor func finishNative() {
+            possible = nil
+            if manualNative { pipController = nil }
+            manualNative = false
+            MPVPictureInPicture.shared.setNative(false)
+        }
+
+        func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                        failedToStartPictureInPictureWithError error: Error) {
+            DispatchQueue.main.async { self.finishNative() }
+        }
         private var foregroundObserver: NSObjectProtocol?
 
         override init() {
@@ -4920,7 +4948,7 @@ struct VideoLayerView: UIViewRepresentable {
         }
 
         func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-            DispatchQueue.main.async { PlayerPresenter.shared.pictureInPictureDidStop() }
+            DispatchQueue.main.async { self.finishNative(); PlayerPresenter.shared.pictureInPictureDidStop() }
         }
     }
 
@@ -4928,7 +4956,7 @@ struct VideoLayerView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PlayerLayerUIView {
         let view = PlayerLayerUIView(player: player)
-        if AVPictureInPictureController.isPictureInPictureSupported() {
+        if !useComposite, AVPictureInPictureController.isPictureInPictureSupported() {
             let controller = AVPictureInPictureController(playerLayer: view.playerLayer)
             controller?.delegate = context.coordinator
             context.coordinator.pipController = controller
@@ -4939,12 +4967,39 @@ struct VideoLayerView: UIViewRepresentable {
     func updateUIView(_ uiView: PlayerLayerUIView, context: Context) {
         if !MPVPictureInPicture.shared.holds(uiView.playerLayer) { uiView.player = player }
         uiView.playerLayer.videoGravity = videoGravity
-        if pipTrigger > context.coordinator.lastPipTrigger {
+        let owner = context.coordinator
+        let manual = pipTrigger > owner.lastPipTrigger
+        if useComposite && !manual && !owner.manualNative && owner.pipController?.isPictureInPictureActive != true {
+            owner.pipController = nil
+        } else if (!useComposite || manual), owner.pipController == nil,
+                  AVPictureInPictureController.isPictureInPictureSupported() {
+            owner.pipController = AVPictureInPictureController(playerLayer:uiView.playerLayer)
+            owner.pipController?.delegate = owner
+        }
+        if manual {
             context.coordinator.lastPipTrigger = pipTrigger
             if context.coordinator.pipController?.isPictureInPictureActive == true {
                 context.coordinator.pipController?.stopPictureInPicture()
             } else {
-                context.coordinator.pipController?.startPictureInPicture()
+                guard let controller = owner.pipController else { return }
+                MPVPictureInPicture.shared.setNative(true)
+                owner.manualNative = useComposite
+                controller.canStartPictureInPictureAutomaticallyFromInline = false
+                if controller.isPictureInPicturePossible {
+                    controller.startPictureInPicture()
+                } else {
+                    owner.possible = controller.observe(\.isPictureInPicturePossible,options:[.initial,.new]) { [weak owner] _,_ in
+                        DispatchQueue.main.async {
+                            guard let owner, owner.possible != nil, let player = owner.pipController,
+                                  player.isPictureInPicturePossible else { return }
+                            owner.possible = nil
+                            player.startPictureInPicture()
+                        }
+                    }
+                    DispatchQueue.main.asyncAfter(deadline:.now()+5) { [weak owner] in
+                        if owner?.possible != nil { owner?.finishNative() }
+                    }
+                }
             }
         }
     }

@@ -31,6 +31,8 @@ struct NCOPost: Codable {
         vposMs = Int((row.time * 1000).rounded())
         commands = row.commands
         userId = row.user
+        postedAt = row.postedAt
+        isPremium = row.premium
         shiroxFork = row.id.hasPrefix("nv:owner:") ? "owner" : row.id.hasPrefix("nv:easy:") ? "easy" : "main"
     }
 
@@ -61,7 +63,8 @@ struct NCOPost: Codable {
     }
 
     var row: NCOComment {
-        NCOComment(id: "nv:" + shiroxFork + ":" + id, time: Double(vposMs) / 1000, body: body, user: userId, commands: commands)
+        NCOComment(id: "nv:" + shiroxFork + ":" + id, time: Double(vposMs) / 1000, body: body, user: userId, commands: commands,
+                   postedAt: postedAt, premium: isPremium)
     }
 }
 
