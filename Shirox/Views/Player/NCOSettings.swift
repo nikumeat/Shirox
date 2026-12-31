@@ -263,7 +263,7 @@ private struct NCOPerformanceControls: View {
                 exporting = true
             }
             .fileExporter(isPresented:$exporting,document:document,contentType:.json,
-                          defaultFilename:"Shirox-v8-diagnostics") { result in
+                          defaultFilename:"Shirox-v9-diagnostics") { result in
                 document = nil
                 if case .failure = result { message = "診断ファイルを保存できませんでした。" }
                 else { message = "診断ファイルを保存しました。" }

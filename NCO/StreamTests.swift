@@ -1,14 +1,22 @@
 import Foundation
 
+// Optimized macOS tests otherwise print only "illegal instruction" on a trap.
+private func verifyStream(_ condition: Bool, file: StaticString = #fileID, line: UInt = #line) {
+    if !condition {
+        FileHandle.standardError.write(Data("stream check failed at \(file):\(line)\n".utf8))
+        fatalError("stream check failed", file:file, line:line)
+    }
+}
+
 func testV8Policy() {
     let mb = NCOMemory.mib
     var memory = NCOMemory(available:2_000*mb,footprint:500*mb,ram:16_384*mb)
     let full = memory.budget(mode:5,custom:10000,used:0,pip:false,warming:false,warning:false)
-    precondition(full == 512*mb)
+    verifyStream(full == 512*mb)
     memory.available = 120*mb
-    precondition(memory.budget(mode:5,custom:500,used:0,pip:false,warming:false,warning:false) <= 8*mb)
+    verifyStream(memory.budget(mode:5,custom:500,used:0,pip:false,warming:false,warning:false) <= 8*mb)
     memory.available = 2_000*mb
-    precondition(memory.budget(mode:4,custom:128,used:0,pip:false,warming:false,warning:true) <= 24*mb)
+    verifyStream(memory.budget(mode:4,custom:128,used:0,pip:false,warming:false,warning:true) <= 24*mb)
     for policy in 0...4 {
         var control = NCOLoadControl()
         func run(_ interval: Double, _ count: Int, _ thermal: Int) {
@@ -16,17 +24,17 @@ func testV8Policy() {
                 let prior = control.admission(500,policy:policy)
                 control.sample(interval:interval,hz:120,thermal:thermal,policy:policy,playing:true)
                 let change = abs(control.admission(500,policy:policy)-prior)
-                precondition(change<=35)
+                verifyStream(change<=35)
             }
         }
         run(0.05,1,0)
         run(1/120,300,0)
-        precondition(control.admission(500,policy:policy)==500)
+        verifyStream(control.admission(500,policy:policy)==500)
         run(1/60,1200,2)
         let reduced = control.admission(500,policy:policy)
-        precondition(policy == 4 ? reduced == 500 : reduced < 500)
+        verifyStream(policy == 4 ? reduced == 500 : reduced < 500)
         run(1/120,3600,0)
-        precondition(control.admission(500,policy:policy)==500)
+        verifyStream(control.admission(500,policy:policy)==500)
     }
     for rate in [1.0,1.5,1.75,2.0] {
         var center = 0.0
@@ -35,8 +43,8 @@ func testV8Policy() {
             let t = Double(q)*rate/4
             if NCOFeed.needsWindow(t,center) { changes.append(t); center=t }
         }
-        precondition(changes.count==5)
-        if rate==1.75 { precondition(changes[0]==24.0625) }
+        verifyStream(changes.count==5)
+        if rate==1.75 { verifyStream(changes[0]==24.0625) }
         print("v8 window trace",rate,changes)
     }
     var meter = NCOFrameMeter(), stats = NCOStats()
@@ -44,7 +52,7 @@ func testV8Policy() {
         meter.recordRender(0.7)
         _ = meter.update(10+Double(i)/120,target:120,stats:&stats)
     }
-    precondition(abs((stats.fps ?? 0)-120)<0.001 && stats.missed==0)
+    verifyStream(abs((stats.fps ?? 0)-120)<0.001 && stats.missed==0)
     print("v8 policy, clock and memory tests passed")
 }
 
@@ -84,38 +92,38 @@ func testV8Stream() async {
     for edge in stride(from:8,through:120,by:8) {
         let time = Double(edge)
         await settle(time-0.02)
-        precondition(!rendered.isEmpty)
+        verifyStream(!rendered.isEmpty)
         let startIDs = Set(rendered)
         draw(time)
-        precondition(!rendered.isEmpty && !startIDs.isDisjoint(with:rendered))
+        verifyStream(!rendered.isEmpty && !startIDs.isDisjoint(with:rendered))
         if edge%24 == 0 {
             let before = rendered
             scene.update(feed(time))
             draw(time)
-            precondition(!before.isEmpty && Set(before)==Set(rendered))
+            verifyStream(!before.isEmpty && Set(before)==Set(rendered))
             let count = rendered.count
             draw(time,cap:1)
-            precondition(rendered.count==count)
+            verifyStream(rendered.count==count)
             scene.memoryWarning()
             draw(time)
-            precondition(!rendered.isEmpty)
+            verifyStream(!rendered.isEmpty)
         }
         draw(time+0.02)
-        precondition(!rendered.isEmpty && Set(rendered).count==rendered.count)
+        verifyStream(!rendered.isEmpty && Set(rendered).count==rendered.count)
         tested += 1
     }
     scene.update(feed(24))
     await settle(24.0625)
     let frozen = rendered
-    for _ in 0..<20 { draw(24.0625); precondition(frozen==rendered) }
+    for _ in 0..<20 { draw(24.0625); verifyStream(frozen==rendered) }
     scene.update(NCOFeed.merge(posts,words:"境界47",users:"",total:posts.count))
     await settle(24.0625)
-    precondition(!rendered.contains("fixture-47"))
-    precondition(scene.stats.resets==0)
+    verifyStream(!rendered.contains("fixture-47"))
+    verifyStream(scene.stats.resets==0)
     let export = NCODiagnostics.shared
     export.append(scene.stats)
     let text = String(decoding:export.export()!,as:UTF8.self)
-    precondition(!text.contains("fixture") && !text.contains("境界47"))
+    verifyStream(!text.contains("fixture") && !text.contains("境界47"))
     export.clear()
     print("v8 continuity passed",tested,"edges, 5 refreshes, pause/seek/NG/warning; resets",scene.stats.resets)
     scene.reset("話変更")
@@ -133,21 +141,21 @@ func testV8Stream() async {
         await settle(4.5)
         let prep = (clock.systemUptime-begin)*1000
         let count = rendered.count
-        precondition(scene.stats.eligible == n && count > 0)
-        precondition(count + scene.stats.memoryExcluded == n)
+        verifyStream(scene.stats.eligible == n && count > 0)
+        verifyStream(count + scene.stats.memoryExcluded == n)
         var total = 0.0, maximum = 0.0
         for i in 0..<120 {
             let start = clock.systemUptime
             draw(4.5+Double(i)/120)
             let ms = (clock.systemUptime-start)*1000
-            precondition(rendered.count == count)
+            verifyStream(rendered.count == count)
             total += ms; maximum = max(maximum,ms)
         }
         print("v8 stream bench",n,"drawn",count,"memoryDeferred",scene.stats.memoryExcluded,"mean/max ms",total/120,maximum,"bytes",scene.stats.cacheBytes,"prepare",prep)
         let before = Set(rendered)
         scene.update(NCOFeed(rows:batch,total:n))
         draw(5.5)
-        precondition(!rendered.isEmpty && Set(rendered)==before)
+        verifyStream(!rendered.isEmpty && Set(rendered)==before)
         #if NCO_COMPARE_V7
         await NCOPCPlanner.shared.purge()
         let old = V7PCScene()
@@ -168,13 +176,13 @@ func testV8Stream() async {
         }
         old.reset()
         let blank = prior(5.5)
-        precondition(blank == 0 && oldCount>0)
+        verifyStream(blank == 0 && oldCount>0)
         print("v7 stream bench",n,"drawn",oldCount,"mean/max ms",oldTotal/120,oldMax,"prepare",oldPrep,"on refresh",blank)
         old.reset()
         #endif
         // Crossing the last exit must end the stable interpolation interval.
         draw(12)
-        precondition(rendered.isEmpty)
+        verifyStream(rendered.isEmpty)
         scene.reset()
     }
 }
@@ -193,7 +201,7 @@ func testV9Control() {
         guard case .retry = status.gate else { fatalError("unverified asset") }
     }
     status.protection = .clear
-    precondition(status.gate == .allow)
+    verifyStream(status.gate == .allow)
     var failures = Set<String>()
     for i in 0..<4 {
         status.external = i == 0
@@ -203,28 +211,28 @@ func testV9Control() {
         guard case .refuse(let message) = status.gate else { fatalError("unsafe gate") }
         failures.insert(message)
     }
-    precondition(failures.count == 4)
+    verifyStream(failures.count == 4)
     var session = NCOPiPSession()
     for _ in 0..<100 {
-        precondition(session.action(warm:true,reusable:false) == .start)
+        verifyStream(session.action(warm:true,reusable:false) == .start)
         session.begin(warm:true)
         let prior = session.token
-        precondition(session.action(warm:true,reusable:true) == .reject)
-        precondition(session.action(warm:false,reusable:false) == .replace)
-        precondition(session.action(warm:false,reusable:true) == .promote)
+        verifyStream(session.action(warm:true,reusable:true) == .reject)
+        verifyStream(session.action(warm:false,reusable:false) == .replace)
+        verifyStream(session.action(warm:false,reusable:true) == .promote)
         session.leaving = true
-        precondition(session.action(warm:false,reusable:true) == .reject)
+        verifyStream(session.action(warm:false,reusable:true) == .reject)
         let timeout = session.nextDeadline()
         session.end()
-        precondition(session.token != prior && session.deadline != timeout)
-        precondition(session.action(warm:false,reusable:false) == .start)
+        verifyStream(session.token != prior && session.deadline != timeout)
+        verifyStream(session.action(warm:false,reusable:false) == .start)
         session.begin(warm:false)
-        precondition(session.action(warm:true,reusable:false) == .reject)
+        verifyStream(session.action(warm:true,reusable:false) == .reject)
         session.active = true
-        precondition(session.action(warm:false,reusable:false) == .stop)
+        verifyStream(session.action(warm:false,reusable:false) == .stop)
         session.end()
         session.native = true
-        precondition(session.action(warm:false,reusable:false) == .reject)
+        verifyStream(session.action(warm:false,reusable:false) == .reject)
         session.native = false
     }
     for rate in [1.0,1.5,1.75,2.0] {
@@ -233,15 +241,15 @@ func testV9Control() {
             let now = Double(i)/120
             let media = floor(now*rate*24+1e-8)/24
             let time = clock.sample(media:media,now:now,rate:rate,playing:true)
-            precondition(time >= prior && abs(time-now*rate) < 0.05)
+            verifyStream(time >= prior && abs(time-now*rate) < 0.05)
             prior = time
         }
         for k in 1...40 {
             let time = clock.sample(media:rate*10,now:10+Double(k)/120,rate:rate,playing:true)
-            precondition(time >= prior && !clock.jumped)
+            verifyStream(time >= prior && !clock.jumped)
             prior = time
         }
-        precondition(clock.sample(media:1,now:11,rate:rate,playing:true)==1 && clock.jumped)
+        verifyStream(clock.sample(media:1,now:11,rate:rate,playing:true)==1 && clock.jumped)
     }
     print("v9 AV safety gates, 100 session cycles, retry and 4 clock rates passed")
 }
@@ -264,9 +272,9 @@ func testV9Admission() async {
             func draw(_ t: Double) {
                 ids.removeAll(keepingCapacity:true)
                 scene.render(at:t,size:size,style:style,resolution:2,cap:50,opacity:1,rate:1.75,pressure:0) { id,_ in
-                    precondition(ids.insert(id).inserted)
+                    verifyStream(ids.insert(id).inserted)
                 }
-                precondition(ids.count <= 50)
+                verifyStream(ids.count <= 50)
             }
             func settle(_ t: Double) async {
                 for _ in 0..<800 {
@@ -279,32 +287,33 @@ func testV9Admission() async {
             scene.update(NCOFeed(rows:batch,total:batch.count))
             await settle(6.1)
             let original = ids
-            precondition(original.count == 50 && scene.stats.eligible == 76 && scene.stats.capExcluded == 26)
-            for k in 1...670 {
+            verifyStream(original.count == 50 && scene.stats.eligible == 76 && scene.stats.capExcluded == 26)
+            for k in 1...732 {
                 let time = 6.1+Double(k)/120
                 if k==60 {
-                    // Change the input in this same bucket, not just its revision.
+                    // Publish an update during the lifetime of the excluded group.
                     var changed = batch
                     changed.append(NCOComment(id:"later",time:14,body:"追記",user:"",commands:[]))
                     scene.update(NCOFeed(rows:changed,total:changed.count))
                     await settle(time)
                 }
+                if k == 480 { await settle(time) }
                 draw(time)
-                if time < 8.9 { precondition(ids.isSubset(of:original)) }
-                precondition(scene.stats.middleStarts == 0)
+                if time < 8.9 { verifyStream(ids.isSubset(of:original)) }
+                verifyStream(scene.stats.middleStarts == 0)
             }
             await settle(12.2)
-            precondition(ids.count == 5)
-            precondition(scene.stats.prevented >= 26)
+            verifyStream(ids.count == 5)
+            verifyStream(scene.stats.prevented >= 26)
             await settle(8.5)
-            precondition(ids.count == 26)
+            verifyStream(ids.count == 26)
             let restored = ids
             size = CGSize(width:360,height:640)
             await settle(8.5)
-            precondition(restored == ids)
+            verifyStream(restored == ids)
             scene.reconstruct("PiP復帰")
             await settle(8.5)
-            precondition(restored == ids)
+            verifyStream(restored == ids)
             scene.reset()
         }
     }
