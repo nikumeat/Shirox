@@ -32,12 +32,7 @@ struct NCOPCPlan: Decodable, Sendable {
     }
 }
 
-#if canImport(JavaScriptCore) && canImport(CoreText)
-import CoreGraphics
-import CoreText
-import JavaScriptCore
-
-struct NCOPCOptions: Equatable, Sendable {
+struct NCOPCOptions: Hashable, Sendable {
     var scale = 1.0
     var stroke = 0.35
     var keepCA = false
@@ -46,6 +41,14 @@ struct NCOPCOptions: Equatable, Sendable {
     var outline = 6.0
     var shadow = 0.0
 
+}
+
+#if canImport(JavaScriptCore) && canImport(CoreText)
+import CoreGraphics
+import CoreText
+import JavaScriptCore
+
+extension NCOPCOptions {
     func line(_ text: String, _ size: Double, _ bold: Int, _ kind: Int) -> CTLine {
         let serif = kind == 1 || font == 3
         let index = min(2,max(0,weight))
@@ -70,11 +73,21 @@ struct NCOPCOptions: Equatable, Sendable {
 
 // A serial, non-main executor owns the VM. Never evaluate a comment as code.
 actor NCOPCPlanner {
+    #if NCO_TEST
+    static let shared = NCOPCPlanner(directory:URL(fileURLWithPath:"Shirox/Resources",isDirectory:true))
+    #else
     static let shared = NCOPCPlanner()
+    #endif
     private let directory: URL?
     private var context: JSContext?
-    private var lastOptions = NCOPCOptions()
-    private var layouts: [(Data,NCOPCPlan)] = []
+    private var layouts: [(Data,NCOPCOptions,NCOPCPlan)] = []
+    private var lastJS: Double?
+    func purge() { layouts.removeAll(); context = nil }
+    func measured(_ rows: [NCOComment], _ options: NCOPCOptions) -> (NCOPCPlan?,Double?) {
+        lastJS = nil
+        let result = plan(rows,options)
+        return (result,lastJS)
+    }
     private var invocations = 0
     private struct Input: Encodable {
         let rows: [NCOComment]
@@ -100,11 +113,13 @@ actor NCOPCPlanner {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         guard let data = try? encoder.encode(input) else { return nil }
-        if lastOptions != options {
-            lastOptions = options
-            layouts.removeAll()
+        if let index = layouts.firstIndex(where:{ $0.0 == data && $0.1 == options }) {
+            let hit = layouts.remove(at:index)
+            layouts.append(hit)
+            return hit.2
         }
-        if let cached = layouts.first(where:{ $0.0 == data }) { return cached.1 }
+        guard !Task.isCancelled else { return nil }
+        let start = ProcessInfo.processInfo.systemUptime
         // Periodically release the high-water memory of long, dense episodes.
         if context == nil || invocations % 12 == 0 { context = makeContext() }
         guard let ctx = context else { return nil }
@@ -120,8 +135,13 @@ actor NCOPCPlanner {
             context = nil
             return nil
         }
-        if layouts.count >= 4 { layouts.removeFirst() }
-        layouts.append((data,plan))
+        lastJS = (ProcessInfo.processInfo.systemUptime-start)*1000
+        if data.count <= 2_000_000 {
+            while layouts.count >= 12 || layouts.reduce(data.count,{ $0+$1.0.count }) > 6_000_000 {
+                layouts.removeFirst()
+            }
+            layouts.append((data,options,plan))
+        }
         return plan
     }
 }
@@ -142,7 +162,7 @@ enum NCOPCPaint {
         let w = ceil((item.width + item.pad * 2) * pixels)
         let h = ceil((item.h + item.pad * 2) * pixels)
         guard w > 0, h > 0, w <= 16384, h <= 8192, w*h <= 5000000,
-              let c = CGContext(data:nil,width:Int(w),height:Int(h),bitsPerComponent:8,bytesPerRow:0,
+              let c = CGContext(data:nil,width:Int(w),height:Int(h),bitsPerComponent:8,bytesPerRow:((Int(w)+15)/16)*64,
                                 space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         c.setAllowsAntialiasing(true)
         c.setShouldAntialias(true)
@@ -173,131 +193,6 @@ enum NCOPCPaint {
         }
         if let edge = item.border { c.setStrokeColor(color(edge)); c.stroke(rect,width:3.5) }
         return c.makeImage()
-    }
-}
-#endif
-
-#if os(iOS)
-import UIKit
-
-private struct NCOPCFrame: @unchecked Sendable {
-    struct Texture {
-        let sprite: NCOPCPlan.Sprite
-        let image: CGImage
-    }
-    let plan: NCOPCPlan
-    let textures: [Texture]
-
-    static func prepare(_ rows: [NCOComment], bucket: Int, options: NCOPCOptions,
-                        pixels: Double, budget: Int) async -> Self? {
-        let base = Double(bucket * 8)
-        let start = rows.firstIndex(atOrAfter:base - 12)
-        let end = rows.firstIndex(atOrAfter:base + 8)
-        guard !Task.isCancelled, start < end else { return nil }
-        // Keep the most recent history that fits, with priority for this cohort.
-        let low = max(start,end - 2400)
-        let batch = Array(rows[low..<end])
-        guard let plan = await NCOPCPlanner.shared.plan(batch,options) else { return nil }
-        var textures: [Texture] = []
-        var cache: [[NCOPCPlan.Run]:CGImage] = [:]
-        var cost = 0
-        for s in plan.sprites where s.v >= bucket * 800 && s.v < bucket * 800 + 800 {
-            if Task.isCancelled { return nil }
-            let reusable = s.background == nil && s.border == nil
-            if reusable, let image = cache[s.runs] {
-                textures.append(Texture(sprite:s,image:image))
-                continue
-            }
-            guard let image = autoreleasepool(invoking:{ NCOPCPaint.image(s,options,pixels) }) else { continue }
-            cost += image.bytesPerRow * image.height
-            if cost > budget { break }
-            if reusable { cache[s.runs] = image }
-            textures.append(Texture(sprite:s,image:image))
-        }
-        return Self(plan:plan,textures:textures)
-    }
-}
-
-@MainActor
-final class NCOPCScene {
-    struct Part {
-        let id: Int
-        let value: NCOPiPImage
-    }
-    private var frames: [Int:NCOPCFrame] = [:]
-    private var pending: [Int:Task<Void,Never>] = [:]
-    private var requested = Set<Int>()
-    private var serial = 0
-    private var rasterScale = 0.0
-    private var options: NCOPCOptions?
-    private let pip: Bool
-    private(set) var revision = 0
-    var isPreparing: Bool { !pending.isEmpty }
-    init(pip: Bool = false) { self.pip = pip }
-
-    func reset() {
-        for task in pending.values { task.cancel() }
-        pending.removeAll()
-        requested.removeAll()
-        frames.removeAll()
-        serial += 1
-        revision += 1
-    }
-
-    func parts(_ rows: [NCOComment], at t: Double, size: CGSize, style: NCOAppearance,
-               resolution: Double, cap: Int, opacity: Double) -> [Part] {
-        guard t.isFinite, abs(t) < 1000000, !rows.isEmpty else { return [] }
-        let scale = min(Double(size.width)/1920,Double(size.height)/1080)
-        let pixels = scale * resolution
-        guard pixels > 0 else { return [] }
-        let config = NCOPCOptions(scale:style.scale,stroke:style.stroke,keepCA:style.keepCA,
-                                  font:style.font,weight:style.weight,outline:style.outline,shadow:style.shadow)
-        if rasterScale != pixels || options != config {
-            reset()
-            rasterScale = pixels
-            options = config
-        }
-        let speed = max(0.25,style.speed)
-        let lo = Int(floor((t - max(9,4.25/speed)) / 8))
-        let hi = Int(floor((t + 2.0 + 2/speed) / 8))
-        for key in requested where !(lo...hi).contains(key) {
-            pending.removeValue(forKey:key)?.cancel()
-            requested.remove(key)
-            frames.removeValue(forKey:key)
-        }
-        for b in lo...hi where !requested.contains(b) {
-            requested.insert(b)
-            let token = serial
-            let large = ProcessInfo.processInfo.physicalMemory >= 7_000_000_000
-            let budget = (pip ? (large ? 32 : 16) : (large ? 72 : 32)) * 1024 * 1024
-            pending[b] = Task { [weak self] in
-                let result = await NCOPCFrame.prepare(rows,bucket:b,options:config,pixels:pixels,budget:budget)
-                guard let self, !Task.isCancelled, token == self.serial else { return }
-                self.pending[b] = nil
-                self.frames[b] = result
-                self.revision += 1
-            }
-        }
-        // Match drawCanvas at every centisecond; interpolate the path in
-        // between for ProMotion. The timeline and script use integer ticks.
-        let tick = t * 100
-        let ox = (Double(size.width) - scale * 1920) / 2
-        let oy = (Double(size.height) - scale * 1080) / 2
-        var parts: [Part] = []
-        for b in lo...hi {
-            guard let frame = frames[b] else { continue }
-            let mask = frame.plan.mask(floor(tick))
-            for entry in frame.textures {
-                let s = entry.sprite
-                guard let left = s.position(tick:tick,speed:speed,mask:mask) else { continue }
-                let rect = CGRect(x:ox+(left-s.pad)*scale,y:oy+(s.y-s.top-s.pad)*scale,
-                                  width:Double(entry.image.width)/resolution,height:Double(entry.image.height)/resolution)
-                let value = NCOPiPImage(image:entry.image,rect:rect,alpha:s.alpha*opacity)
-                parts.append(Part(id:b*4096+s.index,value:value))
-                if parts.count == cap { return parts }
-            }
-        }
-        return parts
     }
 }
 #endif

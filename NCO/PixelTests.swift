@@ -36,7 +36,7 @@ import CoreVideo
         precondition(sample(source,12,18) == 0xff0000ff)
         let clean = mixer.render(source,target:CGSize(width:960,height:540),overlays:[])!
         precondition(sample(clean,12,18) == 0xff0000ff)
-        for count in [100,300,311,500,1000] {
+        for count in [100,200,300,311,500,1000] {
             let start = Date()
             for tick in 0..<60 {
                 autoreleasepool {

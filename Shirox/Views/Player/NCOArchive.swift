@@ -340,9 +340,9 @@ final class NCOArchive {
         }
     }
 
-    func window(time: Double, shifts: [String:Double], easy: Bool) throws -> [NCOComment] {
+    func window(time: Double, shifts: [String:Double], easy: Bool, before: Double = 24, ahead: Double = 38) throws -> [NCOComment] {
         var rows: [NCOComment] = []
-        let low = time - 24, high = time + 38
+        let low = time - before, high = time + ahead
         let minOffset = min(0,shifts.values.min() ?? 0)
         let maxOffset = max(0,shifts.values.max() ?? 0)
         try visit(Int64((low - maxOffset)*1000),Int64((high - minOffset)*1000)) { src, post in

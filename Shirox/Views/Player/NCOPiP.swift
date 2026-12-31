@@ -3,6 +3,20 @@ import AVFoundation
 import QuartzCore
 import UIKit
 
+// A weak rendezvous avoids keeping the episode alive or reading the same
+// SQLite window a second time while preparing automatic PiP.
+@MainActor
+final class NCOInlineFeed {
+    static weak var current: NCOInlineFeed?
+    private(set) var key = ""
+    private(set) var feed = NCOFeed()
+    func set(key: String, feed: NCOFeed) {
+        self.key = key
+        self.feed = feed
+        Self.current = self
+    }
+}
+
 // A separate reader stays alive after SwiftUI dismisses the fullscreen view.
 // It uses the same archive windows, source offsets, filters and post IDs.
 private struct NCOPiPReader {
@@ -12,6 +26,7 @@ private struct NCOPiPReader {
     let easy: Bool
     let words: String
     let users: String
+    let total: Int
 
     static func open(_ episode: NCOEpisode) async -> Self? {
         let store = NCOStore.shared
@@ -25,15 +40,15 @@ private struct NCOPiPReader {
         let easy = prefs.object(forKey:"nco.easy") as? Bool ?? true
         let words = prefs.string(forKey:"nco.words") ?? ""
         let users = prefs.string(forKey:"nco.users") ?? ""
-        let base = saved?.timeline(episode,easy:easy).filtered(words:words,users:users) ?? []
+        let base = saved?.timeline(episode,easy:easy) ?? []
         let url: URL? = info.total > 0 ? await store.archiveURL(episode) : nil
         guard !base.isEmpty || url != nil else { return nil }
-        return Self(base:base,url:url,shifts:NCOOverlay.offsets(episode,saved,info),easy:easy,words:words,users:users)
+        return Self(base:base,url:url,shifts:NCOOverlay.offsets(episode,saved,info),easy:easy,words:words,users:users,total:base.count+info.total)
     }
 
-    func window(_ t: Double) async -> [NCOComment] {
-        guard let url else { return base }
-        return await NCOOverlay.window(url,t,shifts,easy,words,users,base)
+    func window(_ t: Double) async -> NCOFeed? {
+        guard let url else { return NCOFeed.merge(base,words:words,users:users,total:total) }
+        return await NCOFeed.load(url:url,at:t,shifts:shifts,easy:easy,words:words,users:users,base:base,total:total)
     }
 }
 
@@ -55,6 +70,7 @@ final class NCOPiPInput: @unchecked Sendable {
 @MainActor
 final class NCOPiPVideo {
     private struct Entry {
+        let id: String
         let path: NCOTrajectory
         let y: Double
         let image: CGImage
@@ -76,6 +92,13 @@ final class NCOPiPVideo {
     private var positions = NCOPlacement()
     private var clock = NCOPlaybackClock()
     private var entries: [Entry] = []
+    private var entryIDs = Set<String>()
+    private var lastRevision: UUID?
+    private var load = NCOLoadControl()
+    private var lastTick = 0.0
+    private var meter = NCOFrameMeter()
+    private var retryAfter = -Double.infinity
+    private var warning: NSObjectProtocol?
     private var cursor = 0
     private var last = -Double.infinity
     private var lastSize = CGSize.zero
@@ -132,11 +155,20 @@ final class NCOPiPVideo {
                               spacing:value("spacing",3.0),adaptive:value("adaptive",true),quality:inherit ? value("quality",3) : 3,fps:hz,
                               showFPS:false,font:value("font",0),weight:value("weight",2),outline:value("outline",6.0),
                               shadow:value("shadow",0.0),placement:placement,keepCA:value("keepCA",false),
-                              stroke:value("stroke",0.35))
+                              stroke:value("stroke",0.35),priority:value("v8.policy",0),
+                              memoryMode:value("v8.memory",0),memoryMB:value("v8.mb",128),
+                              monitor:value("v8.monitor",value("showFPS",false) ? 1 : 0))
         textures.setBudget(16 * 1024 * 1024)
     }
 
     func start(warming: Bool, deliver: @escaping (CVPixelBuffer) -> Void, failed: @escaping (String) -> Void) {
+        warning = NotificationCenter.default.addObserver(forName:UIApplication.didReceiveMemoryWarningNotification,
+            object:nil,queue:.main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.pc.memoryWarning()
+                self?.textures.clear()
+            }
+        }
         self.deliver = deliver
         self.failed = failed
         if let av = engine as? AVPlayerEngine {
@@ -173,6 +205,8 @@ final class NCOPiPVideo {
 
     func setWarm(_ warm: Bool) {
         warming = warm
+        meter = NCOFrameMeter()
+        lastTick = 0
         timer?.invalidate()
         lastFrameTime = CACurrentMediaTime()
         lastRendered = -.infinity
@@ -185,6 +219,8 @@ final class NCOPiPVideo {
     }
 
     func stop() {
+        if let warning { NotificationCenter.default.removeObserver(warning) }
+        warning = nil
         generation += 1
         timer?.invalidate()
         timer = nil
@@ -223,18 +259,42 @@ final class NCOPiPVideo {
         clock = NCOPlaybackClock()
     }
 
+    private func apply(_ feed: NCOFeed, at t: Double) {
+        guard lastRevision != feed.revision else { return }
+        lastRevision = feed.revision
+        rows = feed.rows
+        pc.update(feed)
+        center = feed.center ?? t
+        if style.placement.mode != .pc {
+            let ids = Set(rows.map(\.id))
+            entries.removeAll { !ids.contains($0.id) }
+            entryIDs = Set(entries.map(\.id))
+            pixelCost = entries.reduce(0) { $0 + $1.image.width * $1.image.height }
+            cursor = rows.firstIndex(atOrAfter:t - 5/max(0.25,style.speed))
+        }
+        lastRendered = -.infinity
+    }
+
     private func refreshWindow(at t: Double) {
         guard reading == nil, let reader else { return }
-        if center.isFinite && (reader.url == nil || (t >= center - 3 && t < center + 24)) { return }
+        if warming, let live = NCOInlineFeed.current, live.key == episode.key,
+           live.feed.total > 0, !NCOFeed.needsWindow(t,live.feed.center ?? t) {
+            apply(live.feed,at:t)
+            return
+        }
+        guard CACurrentMediaTime() >= retryAfter else { return }
+        if center.isFinite && (reader.url == nil || !NCOFeed.needsWindow(t,center)) { return }
         reading = Task { [weak self] in
             let batch = await reader.window(t)
             guard let self, !Task.isCancelled else { return }
-            self.rows = batch
-            self.pc.reset()
-            self.center = t
-            self.last = -.infinity
-            self.lastRendered = -.infinity
             self.reading = nil
+            guard let batch else {
+                self.retryAfter = CACurrentMediaTime()+1
+                if !self.center.isFinite { self.failed?("保存コメントを読み込めませんでした。") }
+                return
+            }
+            let current = (self.engine?.currentTime ?? t)-self.style.delay
+            if !NCOFeed.needsWindow(current,t) { self.apply(batch,at:t) }
         }
     }
 
@@ -280,9 +340,10 @@ final class NCOPiPVideo {
     private func tick(previewReady: Bool = false) {
         guard !processing, let engine, reader != nil else { return }
         let media = engine.currentTime
-        guard media.isFinite else { return }
+        guard media.isFinite, abs(media)<1000000 else { return }
         let now = CACurrentMediaTime()
         let playing = engine.timeControl == .playing
+        if warming && !playing && media == lastMedia && lastRendered.isFinite && pcRevision == pc.revision { return }
         if warming, !previewReady, let mpv = engine as? MPVEngine, playing || frame == nil {
             preview(mpv)
             return
@@ -322,6 +383,12 @@ final class NCOPiPVideo {
         let renderWidth = warming ? 480.0 : width
         let scale = min(1,renderWidth / w,(style.quality == 3 ? 1440.0 : 960.0) / h)
         let size = CGSize(width:max(2,floor(w * scale / 2) * 2),height:max(2,floor(h * scale / 2) * 2))
+        let start = CACurrentMediaTime()
+        if !warming {
+            load.sample(interval:now-lastTick,hz:style.fps,thermal:ProcessInfo.processInfo.thermalState.rawValue,
+                        policy:style.policy,playing:playing)
+            lastTick = now
+        }
         let overlays = overlays(at:t,size:size)
         // Never arm the automatic controller with a placeholder frame
         // while the PC layout for this point in the episode is pending.
@@ -345,6 +412,25 @@ final class NCOPiPVideo {
                     return
                 }
                 self.failures = 0
+                let completed = CACurrentMediaTime()
+                let elapsed = (completed-start)*1000
+                if self.warming {
+                    NCODiagnostics.shared.warmCost = elapsed
+                    NCODiagnostics.shared.warmFrames += 1
+                } else if self.style.monitor > 0 {
+                    self.meter.recordRender(elapsed)
+                    var stats = self.pc.stats
+                    if self.meter.update(completed,target:self.style.fps,stats:&stats) {
+                        stats.media = t
+                        stats.rate = Double(self.engine?.rate ?? 0)
+                        stats.target = self.style.fps
+                        stats.thermal = ProcessInfo.processInfo.thermalState.rawValue
+                        stats.load = self.load.level
+                        stats.policy = self.style.policy
+                        if self.style.placement.mode != .pc { stats.drawn = self.entries.count }
+                        NCODiagnostics.shared.append(stats)
+                    }
+                }
                 self.deliver?(result)
             }
         }
@@ -355,8 +441,13 @@ final class NCOPiPVideo {
         var result: [NCOPiPImage]
         if style.placement.mode == .pc {
             let quality = style.quality == 0 ? 0.6 : style.quality == 1 ? 0.85 : 1.0
-            result = pc.parts(rows,at:t,size:size,style:style,resolution:quality,
-                              cap:style.limit,opacity:opacity).map(\.value)
+            let cap = load.admission(style.limit,policy:style.policy)
+            result = []
+            result.reserveCapacity(min(cap,max(16,pc.stats.drawn)))
+            pc.render(at:t,size:size,style:style,resolution:quality,cap:cap,opacity:opacity,
+                      rate:Double(engine?.rate ?? 1),pressure:load.level,warming:warming) { _,image in
+                result.append(image)
+            }
             pcRevision = pc.revision
             if size != lastSize { lastSize = size; lastCue = nil }
         } else {
@@ -395,6 +486,7 @@ final class NCOPiPVideo {
             lastSize = size
             positions.reset(height:area,pitch:pitch)
             entries.removeAll(keepingCapacity:true)
+            entryIDs.removeAll(keepingCapacity:true)
             pixelCost = 0
             cursor = rows.firstIndex(atOrAfter:t - life)
             lastCue = nil
@@ -402,16 +494,20 @@ final class NCOPiPVideo {
         }
         last = t
         for i in entries.indices.reversed() where entries[i].path.start + entries[i].path.duration <= t {
-            let image = entries.remove(at:i).image
+            let expired = entries.remove(at:i)
+            entryIDs.remove(expired.id)
+            let image = expired.image
             pixelCost -= image.width * image.height
         }
         let end = rows.firstIndex(atOrAfter:t.nextUp)
         cursor = max(cursor,end - max(style.limit,100))
         let deadline = CACurrentMediaTime() + 0.004
-        while cursor < end && entries.count < style.limit && CACurrentMediaTime() < deadline {
+        let cap = load.admission(style.limit,policy:style.policy)
+        while cursor < end && entries.count < cap && CACurrentMediaTime() < deadline {
             let index = cursor
             cursor += 1
             let row = rows[index]
+            guard !entryIDs.contains(row.id) else { continue }
             let pos = row.placement
             let duration = pos == .scroll ? life : life * 0.6
             guard row.time + duration > t,
@@ -422,7 +518,8 @@ final class NCOPiPVideo {
             guard let y = positions.y(index:index,rows:rows,path:path,height:Double(image.height),
                                       screen:size.width,area:area,pitch:pitch,overlap:style.overlap,
                                       style:style.placement) else { continue }
-            entries.append(Entry(path:path,y:y,image:image))
+            entryIDs.insert(row.id)
+            entries.append(Entry(id:row.id,path:path,y:y,image:image))
             pixelCost += image.width * image.height
         }
         if entries.count == style.limit { cursor = end }

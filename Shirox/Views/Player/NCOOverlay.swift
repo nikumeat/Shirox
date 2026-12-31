@@ -3,28 +3,6 @@ import SwiftUI
 import UIKit
 import QuartzCore
 
-struct NCOAppearance: Equatable {
-    let scale: Double
-    let speed: Double
-    let limit: Int
-    let delay: Double
-    let filled: Bool
-    let overlap: Bool
-    let full: Bool
-    let spacing: Double
-    let adaptive: Bool
-    let quality: Int
-    let fps: Int
-    let showFPS: Bool
-    let font: Int
-    let weight: Int
-    let outline: Double
-    let shadow: Double
-    let placement: NCOPlacementStyle
-    var keepCA = false
-    var stroke = 0.35
-}
-
 struct NCOOverlay: View {
     let episode: NCOEpisode
     let engine: any PlaybackEngine
@@ -43,6 +21,10 @@ struct NCOOverlay: View {
     @AppStorage("nco.spacing") private var spacing = 3.0
     @AppStorage("nco.quality") private var quality = 3
     @AppStorage("nco.fps") private var fps = 0
+    @AppStorage("nco.v8.monitor") private var monitor = -1
+    @AppStorage("nco.v8.policy") private var priority = 0
+    @AppStorage("nco.v8.memory") private var memoryMode = 0
+    @AppStorage("nco.v8.mb") private var memoryMB = 128
     @AppStorage("nco.showFPS") private var showFPS = false
     @AppStorage("nco.font") private var font = 0
     @AppStorage("nco.weight") private var weight = 2
@@ -69,8 +51,7 @@ struct NCOOverlay: View {
     @AppStorage("nco.shiftRevision") private var shiftRevision = 0
     @State private var showHint = false
     @State private var record: NCORecord?
-    @State private var rows: [NCOComment] = []
-    @State private var generation = UUID()
+    @State private var feed = NCOFeed()
     @State private var archiveRevision = 0
 
     init(episode: NCOEpisode, engine: any PlaybackEngine, filled: Bool, cues: [SubtitleCue], subtitleDelay: Double) {
@@ -94,22 +75,22 @@ struct NCOOverlay: View {
                       overlap: overlap, full: full, spacing: spacing, adaptive: adaptive,
                       quality: quality, fps: fps, showFPS: showFPS, font: font,
                       weight: weight, outline: outline, shadow: shadow, placement: placement,
-                      keepCA:keepCA,stroke:stroke)
+                      keepCA:keepCA,stroke:stroke,priority:priority,memoryMode:memoryMode,
+                      memoryMB:memoryMB,monitor:monitor < 0 ? (showFPS ? 1 : 0) : monitor)
     }
 
     var body: some View {
         ZStack {
             NCOAutoPiP(episode:episode,engine:engine,cues:cues,subtitleDelay:subtitleDelay,
-                       available:enabled && (record != nil || !rows.isEmpty),style:appearance,opacity:opacity,
+                       available:enabled && (record != nil || !feed.rows.isEmpty),style:appearance,opacity:opacity,
                        filters:[words,users,String(easy),String(revision),String(shiftRevision),source.rawValue])
             if enabled && showHint {
                 Text("コメントの候補を確認してください ・ 吹き出しを長押し")
                     .font(.caption).foregroundStyle(.white).padding(8).background(.black.opacity(0.7), in: Capsule())
                     .frame(maxHeight: .infinity, alignment: .top).padding(.top, 60)
             }
-            if enabled && (showFPS || !rows.isEmpty) {
-                NCOCanvas(engine: engine, rows: rows, generation: generation,
-                          style: appearance)
+            if enabled {
+                NCOCanvas(engine:engine,episodeKey:episode.key,feed:feed,style:appearance)
                     .opacity(opacity)
             }
         }
@@ -165,26 +146,39 @@ struct NCOOverlay: View {
         }
         .task(id: FilterKey(date: record?.saved, words: words, users: users, revision: shiftRevision,
                             easy: easy, refresh: revision, archive: archiveRevision, enabled: enabled)) {
-            guard enabled else { rows = []; return }
+            guard enabled else { feed = NCOFeed(); return }
             let saved = record
-            let filtered = await Self.filter(saved, episode, easy, words, users)
-            guard !Task.isCancelled else { return }
-            rows = filtered
-            generation = UUID()
+            let base = await Self.baseRows(saved,episode,easy)
             let store = NCOStore.shared
             let info = await store.archiveInfo(episode)
-            guard info.total > 0 else { return }
+            guard !Task.isCancelled else { return }
+            let total = base.count + info.total
+            guard info.total > 0 else {
+                let next = await Self.filteredFeed(base,words,users,total)
+                if !Task.isCancelled { feed = next }
+                return
+            }
             let url = await store.archiveURL(episode)
             let shifts = Self.offsets(episode,saved,info)
             var center = -Double.infinity
             while !Task.isCancelled {
                 let t = engine.currentTime - Double(delay + seriesDelay) / 10
-                if t.isFinite && abs(t) < 1000000 && (t < center - 3 || t > center + 24) {
-                    center = t
-                    let window = await Self.window(url, t, shifts, easy, words, users, filtered)
+                if NCOFeed.needsWindow(t,center) {
+                    let result = await NCOFeed.load(url:url,at:t,shifts:shifts,easy:easy,words:words,
+                                                    users:users,base:base,total:total)
                     guard !Task.isCancelled else { return }
-                    rows = window
-                    generation = UUID()
+                    let current = engine.currentTime - Double(delay + seriesDelay) / 10
+                    if let result, !NCOFeed.needsWindow(current,t) {
+                        feed = result
+                        center = t
+                    } else if result == nil {
+                        // A transient read failure cannot replace a valid window.
+                        if feed.rows.isEmpty {
+                            let first = await Self.filteredFeed(base,words,users,total)
+                            if !Task.isCancelled { feed = first }
+                        }
+                        try? await Task.sleep(nanoseconds:1_000_000_000)
+                    }
                 }
                 try? await Task.sleep(nanoseconds:250_000_000)
             }
@@ -203,16 +197,6 @@ struct NCOOverlay: View {
         return shifts
     }
 
-    nonisolated static func window(_ url: URL, _ t: Double, _ shifts: [String:Double], _ easy: Bool,
-                                            _ words: String, _ users: String, _ base: [NCOComment]) async -> [NCOComment] {
-        guard FileManager.default.fileExists(atPath:url.path),
-              let extra = try? NCOArchive(url).window(time:t,shifts:shifts,easy:easy) else { return base }
-        let segment = base[base.firstIndex(atOrAfter:t-24)..<base.firstIndex(atOrAfter:t+38)]
-        var ids = Set(segment.map(\.postKey))
-        let unique = extra.filter { ids.insert($0.postKey).inserted }
-        return (Array(segment) + unique.filtered(words: words, users: users)).sorted { ($0.time,$0.id) < ($1.time,$1.id) }
-    }
-
     private struct FilterKey: Equatable {
         let date: Date?
         let words: String
@@ -224,21 +208,24 @@ struct NCOOverlay: View {
         let enabled: Bool
     }
 
-    nonisolated private static func filter(_ record: NCORecord?, _ episode: NCOEpisode, _ easy: Bool, _ words: String, _ users: String) async -> [NCOComment] {
-        record?.timeline(episode, easy: easy).filtered(words: words, users: users) ?? []
+    nonisolated private static func baseRows(_ record: NCORecord?, _ ep: NCOEpisode, _ easy: Bool) async -> [NCOComment] {
+        record?.timeline(ep,easy:easy) ?? []
+    }
+    nonisolated private static func filteredFeed(_ rows: [NCOComment], _ words: String, _ users: String, _ total: Int) async -> NCOFeed {
+        NCOFeed.merge(rows,words:words,users:users,total:total)
     }
 }
 
 private struct NCOCanvas: UIViewRepresentable {
     let engine: any PlaybackEngine
-    let rows: [NCOComment]
-    let generation: UUID
+    let episodeKey: String
+    let feed: NCOFeed
     let style: NCOAppearance
 
     func makeUIView(context: Context) -> NCOSurface { NCOSurface() }
 
     func updateUIView(_ view: NCOSurface, context: Context) {
-        view.configure(engine: engine, rows: rows, generation: generation, style: style)
+        view.configure(engine:engine,key:episodeKey,feed:feed,style:style)
     }
 
     static func dismantleUIView(_ view: NCOSurface, coordinator: ()) { view.stop() }
@@ -246,6 +233,7 @@ private struct NCOCanvas: UIViewRepresentable {
 
 private final class NCOSurface: UIView {
     private struct Active {
+        let id: String
         let path: NCOTrajectory
         let y: CGFloat
         let layer: CALayer
@@ -255,15 +243,30 @@ private final class NCOSurface: UIView {
     private weak var engine: (any PlaybackEngine)?
     private var link: CADisplayLink?
     private var rows: [NCOComment] = []
-    private var generation: UUID?
+    private var snapshot = NCOFeed()
+    private let liveFeed = NCOInlineFeed()
+    private var episodeKey: String?
+    private var activeIDs = Set<String>()
+    private var load = NCOLoadControl()
+    private var meter = NCOFrameMeter()
+    private var resetCount = 0
+    private var lastReason = "なし"
+    private var forceRefresh = true
     private var style: NCOAppearance?
     private var active: [Active] = []
     private var positions = NCOPlacement()
     private let pc = NCOPCScene()
-    private var pcLayers: [Int:CALayer] = [:]
+    private final class Backing {
+        let layer: CALayer
+        var tick = 0
+        var image: CGImage?
+        init(_ layer: CALayer) { self.layer = layer }
+    }
+    private var pcLayers: [String:Backing] = [:]
+    private var stamp = 0
+    private var expired: [String] = []
     private var pcRevision = -1
     private var pixelCost = 0
-    private var pressure = 0
     private var lastFrame: CFTimeInterval = 0
     private var cursor = 0
     private var last = -Double.infinity
@@ -272,8 +275,6 @@ private final class NCOSurface: UIView {
     private var checked: CFTimeInterval = 0
     private let viewport = UIView()
     private let counter = UILabel()
-    private var frames = 0
-    private var period: CFTimeInterval = 0
     private var requested = 0
     private var clock = NCOPlaybackClock()
     private var pixelScale: CGFloat = 1
@@ -285,40 +286,82 @@ private final class NCOSurface: UIView {
         layer.removeFromSuperlayer()
         layer.contents = nil
         layer.opacity = 1
-        if pool.count < 256 { pool.append(layer) }
+        if pool.count < 512 { pool.append(layer) }
     }
 
     @objc private func lowMemory() {
         textures.clear()
-        pc.reset()
+        pc.memoryWarning()
         pool.removeAll()
-        pressure = 40
     }
 
-    func configure(engine: any PlaybackEngine, rows: [NCOComment], generation: UUID, style: NCOAppearance) {
-        guard self.engine !== engine || self.style != style || self.generation != generation else { return }
-        if self.engine !== engine { clock = NCOPlaybackClock() }
-        if self.style != style { textures.clear() }
-        pc.reset()
-        for layer in pcLayers.values { recycle(layer) }
-        pcLayers.removeAll()
+    private func clearCustom() {
         for item in active { recycle(item.layer) }
-        active.removeAll()
-        self.engine = engine
-        self.generation = generation
-        self.rows = rows
-        self.style = style
+        active.removeAll(keepingCapacity:true)
+        activeIDs.removeAll(keepingCapacity:true)
+        pixelCost = 0
         last = -.infinity
+    }
+
+    func configure(engine: any PlaybackEngine, key: String, feed: NCOFeed, style: NCOAppearance) {
+        let newEpisode = episodeKey != key
+        let newEngine = self.engine !== engine
+        let newFeed = snapshot.revision != feed.revision
+        guard newEpisode || newEngine || newFeed || self.style != style else { return }
+        if newEngine || newEpisode { clock = NCOPlaybackClock() }
+        let modeChanged = self.style?.placement.mode != style.placement.mode
+        if newEpisode || modeChanged {
+            if self.style != nil {
+                resetCount += 1
+                lastReason = newEpisode ? "話変更" : "配置変更"
+                pc.reset(lastReason)
+            }
+            for value in pcLayers.values { recycle(value.layer) }
+            pcLayers.removeAll()
+            clearCustom()
+            textures.clear()
+        }
+        if let old = self.style, style.placement.mode != .pc {
+            if old.font != style.font || old.weight != style.weight || old.outline != style.outline ||
+               old.shadow != style.shadow || old.quality != style.quality || old.scale != style.scale {
+                textures.clear()
+                clearCustom()
+            } else if old.spacing != style.spacing || old.speed != style.speed ||
+                      old.placement != style.placement || old.full != style.full {
+                clearCustom()
+            }
+        }
+        episodeKey = key
+        self.engine = engine
+        self.style = style
+        if newFeed || modeChanged || newEpisode {
+            self.snapshot = feed
+            liveFeed.set(key:key,feed:feed)
+            self.rows = feed.rows
+            pc.update(feed)
+            if style.placement.mode != .pc && last.isFinite {
+                let present = Set(feed.rows.map(\.id))
+                for i in active.indices.reversed() where !present.contains(active[i].id) {
+                    let removed = active.remove(at:i)
+                    activeIDs.remove(removed.id)
+                    pixelCost -= removed.pixels
+                    recycle(removed.layer)
+                }
+                cursor = rows.firstIndex(atOrAfter:last - 5 / max(0.25,style.speed))
+            }
+        }
+        forceRefresh = true
         checked = 0
-        counter.isHidden = !style.showFPS
+        counter.isHidden = style.monitor == 0
+        counter.numberOfLines = 0
+        counter.textAlignment = style.monitor == 1 ? .center : .left
+        counter.font = .monospacedDigitSystemFont(ofSize:style.monitor == 3 ? 10 : 12,weight:.semibold)
         if viewport.superview == nil {
             viewport.clipsToBounds = true
             addSubview(viewport)
             textures.setBudget(pixelLimit * 2)
-            counter.font = .monospacedDigitSystemFont(ofSize:12,weight:.semibold)
             counter.textColor = .white
             counter.backgroundColor = UIColor.black.withAlphaComponent(0.65)
-            counter.textAlignment = .center
             counter.layer.cornerRadius = 6
             counter.clipsToBounds = true
             addSubview(counter)
@@ -333,7 +376,7 @@ private final class NCOSurface: UIView {
         guard window != nil else { return }
         let display = CADisplayLink(target: self, selector: #selector(tick))
         requested = 0
-        period = 0
+        meter = NCOFrameMeter()
         display.add(to: .main, forMode: .common)
         link = display
     }
@@ -341,63 +384,97 @@ private final class NCOSurface: UIView {
     func stop() {
         link?.invalidate()
         link = nil
-        pc.reset()
+        pc.reset("画面離脱")
+        forceRefresh = true
     }
 
-    private func displayPC(_ t: Double, _ style: NCOAppearance, _ cap: Int) {
-        if t == last, pcRevision == pc.revision, lastSize == viewport.bounds.size { return }
+    private func displayPC(_ t: Double, _ style: NCOAppearance, _ cap: Int, _ rate: Double) {
+        if !forceRefresh, t == last, pcRevision == pc.revision, lastSize == viewport.bounds.size { return }
+        forceRefresh = false
         last = t
         lastSize = viewport.bounds.size
-        let parts = pc.parts(rows,at:t,size:lastSize,style:style,resolution:pixelScale,cap:cap,opacity:1)
-        pcRevision = pc.revision
-        let ids = Set(parts.map(\.id))
-        for id in pcLayers.keys where !ids.contains(id) {
-            if let layer = pcLayers.removeValue(forKey:id) { recycle(layer) }
-        }
-        for part in parts {
-            let image = part.value
-            let layer: CALayer
-            if let current = pcLayers[part.id] {
-                layer = current
-            } else {
-                layer = pool.popLast() ?? CALayer()
-                layer.anchorPoint = .zero
+        stamp += 1
+        pc.render(at:t,size:lastSize,style:style,resolution:pixelScale,cap:cap,opacity:1,
+                  rate:rate,pressure:load.level) { id, image in
+            let backing: Backing
+            if let existing = pcLayers[id] { backing = existing }
+            else {
+                backing = Backing(pool.popLast() ?? CALayer())
+                backing.layer.anchorPoint = .zero
+                viewport.layer.addSublayer(backing.layer)
+                pcLayers[id] = backing
+            }
+            backing.tick = stamp
+            let layer = backing.layer
+            if backing.image !== image.image {
+                backing.image = image.image
                 layer.contents = image.image
                 layer.contentsScale = pixelScale
-                layer.bounds = CGRect(origin:.zero,size:image.rect.size)
                 layer.opacity = Float(image.alpha)
-                viewport.layer.addSublayer(layer)
-                pcLayers[part.id] = layer
             }
+            if layer.bounds.size != image.rect.size { layer.bounds = CGRect(origin:.zero,size:image.rect.size) }
             if layer.position != image.rect.origin { layer.position = image.rect.origin }
         }
+        pcRevision = pc.revision
+        expired.removeAll(keepingCapacity:true)
+        for (id,backing) in pcLayers where backing.tick != stamp { expired.append(id) }
+        for id in expired {
+            if let entry = pcLayers.removeValue(forKey:id) { recycle(entry.layer) }
+        }
+    }
+
+    private func report(_ style: NCOAppearance, target: Int, rate: Double, now: Double, at t: Double, cap: Int) {
+        var stats = style.placement.mode == .pc ? pc.stats : NCOStats()
+        guard meter.update(now,target:target,stats:&stats) else { return }
+        if style.placement.mode != .pc {
+            stats.source = snapshot.total
+            stats.window = snapshot.beforeNG?.count ?? rows.count
+            stats.drawn = active.count
+            stats.sqliteMS = snapshot.sqlMS
+            stats.windowTime = snapshot.center
+            let span = 5/max(0.25,style.speed)
+            func eligible(_ posts: [NCOComment]) -> Int {
+                let start = posts.firstIndex(atOrAfter:t-span)
+                let end = posts.firstIndex(atOrAfter:t.nextUp)
+                return posts[start..<end].reduce(0) { n,row in
+                    n + (row.time+span*(row.placement == .scroll ? 1 : 0.6)>t ? 1 : 0)
+                }
+            }
+            stats.beforeNG = eligible(snapshot.beforeNG ?? rows)
+            stats.eligible = eligible(rows)
+            stats.activeBytes = pixelCost*4
+            let memory = NCOMemory.sample()
+            stats.available = memory.available; stats.footprint = memory.footprint
+        }
+        stats.target = target; stats.media = t; stats.rate = rate
+        stats.limit = style.limit; stats.effective = cap
+        stats.thermal = ProcessInfo.processInfo.thermalState.rawValue
+        stats.load = load.level; stats.policy = style.policy
+        stats.resets = resetCount; stats.resetReason = lastReason
+        stats.warmCostMS = NCODiagnostics.shared.warmCost
+        stats.warmFrames = NCODiagnostics.shared.warmFrames
+        NCODiagnostics.shared.append(stats)
+        counter.text = stats.text(style.monitor)
+        let x = safeAreaInsets.left+10, y = safeAreaInsets.top+8
+        let preferred = counter.sizeThatFits(CGSize(width:max(1,bounds.width-x-10),height:bounds.height))
+        counter.frame = CGRect(x:x,y:y,width:min(bounds.width-x,preferred.width+12),
+                               height:min(bounds.height-y,preferred.height+10))
     }
 
     @objc private func tick() {
         guard let engine, let style, bounds.width > 0, bounds.height > 0 else { return }
         guard let link, let screen = window?.screen else { return }
+        if MPVPictureInPicture.shared.isActive { return }
         let playing = engine.timeControl == .playing
         let target = playing ? NCODisplayPolicy.fps(style.fps,maximum:screen.maximumFramesPerSecond) : 10
         if requested != target {
             requested = target
             let hz = Float(target)
             link.preferredFrameRateRange = CAFrameRateRange(minimum:min(30,hz),maximum:hz,preferred:hz)
-            frames = 0
-            period = link.timestamp
-        }
-        if style.showFPS {
-            counter.frame = CGRect(x:safeAreaInsets.left + 10,y:safeAreaInsets.top + 8,width:146,height:25)
-            frames += 1
-            let elapsed = link.timestamp - period
-            if elapsed >= 1 {
-                let value = Int((Double(frames - 1) / elapsed).rounded())
-                counter.text = "\(value) fps  •  \(active.count + pcLayers.count) 件"
-                frames = 1
-                period = link.timestamp
-            }
+            meter = NCOFrameMeter()
         }
         let media = engine.currentTime
-        guard media.isFinite else { return }
+        guard media.isFinite, abs(media)<1000000 else { return }
         let now = link.targetTimestamp
         let t = clock.sample(media:media,now:now,rate:Double(engine.rate),playing:playing) - style.delay
         let scale = NCODisplayPolicy.scale(style.quality,display:traitCollection.displayScale,native:screen.nativeScale)
@@ -435,30 +512,33 @@ private final class NCOSurface: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        if style.adaptive && playing && lastFrame > 0 {
-            let cost = now - lastFrame
-            if cost > 1.8 / Double(target) { pressure = min(40, pressure + 4) }
-            else { pressure = max(0, pressure - 1) }
-        } else { pressure = 0 }
+        let rate = Double(engine.rate)
+        load.sample(interval:now-lastFrame,hz:target,thermal:ProcessInfo.processInfo.thermalState.rawValue,
+                    policy:style.policy,playing:playing)
         lastFrame = now
-        let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
-        let trim = style.adaptive && (hot || pressure >= 12)
-        let cap = trim ? max(1, style.limit / 2) : style.limit
+        let cap = load.admission(style.limit,policy:style.policy)
+        let trim = load.level > 1
+        let start = style.monitor > 0 ? CACurrentMediaTime() : 0
+        defer {
+            if style.monitor > 0 {
+                meter.recordRender((CACurrentMediaTime()-start)*1000)
+                report(style,target:target,rate:rate,now:link.timestamp,at:t,cap:cap)
+            }
+        }
         if style.placement.mode == .pc {
-            displayPC(t,style,cap)
+            displayPC(t,style,cap,rate)
             return
         }
         if clock.jumped || lastSize != frame.size || t < last || t - last > 0.6 {
             lastSize = frame.size
             cursor = rows.firstIndex(atOrAfter: t - duration)
-            for entry in active { recycle(entry.layer) }
-            active.removeAll(keepingCapacity: true)
-            pixelCost = 0
+            clearCustom()
             positions.reset(height:area,pitch:pitch)
         } else if t == last && cursor >= rows.firstIndex(atOrAfter: t.nextUp) { return }
         last = t
         for i in active.indices.reversed() where active[i].path.start + active[i].path.duration <= t {
             let expired = active.remove(at: i)
+            activeIDs.remove(expired.id)
             pixelCost -= expired.pixels
             recycle(expired.layer)
         }
@@ -470,6 +550,7 @@ private final class NCOSurface: UIView {
         while cursor < end && active.count < cap && budget > 0 && CACurrentMediaTime() < deadline {
             let row = rows[cursor]
             cursor += 1
+            guard !activeIDs.contains(row.id) else { continue }
             let position = row.placement
             let life = position == .scroll ? duration : duration * 0.6
             guard row.time + life > t else { continue }
@@ -491,7 +572,8 @@ private final class NCOSurface: UIView {
             layer.minificationFilter = .linear
             layer.magnificationFilter = .linear
             viewport.layer.addSublayer(layer)
-            active.append(Active(path: path, y: y, layer: layer, pixels: pixels))
+            activeIDs.insert(row.id)
+            active.append(Active(id:row.id,path: path, y: y, layer: layer, pixels: pixels))
             pixelCost += pixels
         }
         if active.count >= cap { cursor = end }

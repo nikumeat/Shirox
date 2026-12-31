@@ -61,6 +61,7 @@ struct NCOSettings: View {
             }
             NCODensity()
             NCODisplayControls()
+            NCOPerformanceControls()
             NCOPiPControls()
             Section("表示") {
                 slider("透明度", $opacity, 0.1...1)
@@ -162,7 +163,6 @@ private struct NCOAmountControls: View {
 private struct NCODisplayControls: View {
     @AppStorage("nco.quality") private var quality = 3
     @AppStorage("nco.fps") private var fps = 0
-    @AppStorage("nco.showFPS") private var showFPS = false
     @AppStorage("nco.font") private var font = 0
     @AppStorage("nco.weight") private var weight = 2
     @AppStorage("nco.outline") private var outline = 6.0
@@ -182,7 +182,6 @@ private struct NCODisplayControls: View {
                     Text("\(n) fps").tag(n)
                 }
             }
-            Toggle("実測FPSと表示件数",isOn:$showFPS).switchTint()
             Picker("フォント",selection:$font) {
                 Text("システム").tag(0)
                 Text("丸ゴシック").tag(1)
@@ -198,6 +197,84 @@ private struct NCODisplayControls: View {
             Stepper("影 \(Int(shadow)) pt",value:$shadow,in:0...6,step:1)
         } header: { Text("コメントの描画") } footer: {
             Text("高密度でも解像度は維持します。実際のFPSは画面、電力設定や負荷により変わります。自動負荷調整は同時表示数と描画処理量を抑えます。")
+        }
+    }
+}
+
+private struct NCODiagnosticDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    let data: Data
+    init(_ data: Data) { self.data = data }
+    init(configuration: ReadConfiguration) throws { throw NCOError.invalid }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents:data)
+    }
+}
+
+private struct NCOPerformanceControls: View {
+    @AppStorage("nco.showFPS") private var showFPS = false
+    @AppStorage("nco.v8.monitor") private var monitor = -1
+    @AppStorage("nco.adaptive") private var adaptive = true
+    @AppStorage("nco.v8.policy") private var priority = 0
+    @AppStorage("nco.v8.memory") private var memory = 0
+    @AppStorage("nco.v8.mb") private var mb = 128
+    @State private var document: NCODiagnosticDocument?
+    @State private var exporting = false
+    @State private var message = ""
+
+    var body: some View {
+        Section {
+            Picker("メモリ管理",selection:$memory) {
+                Text("自動").tag(0)
+                Text("省メモリ").tag(1)
+                Text("標準").tag(2)
+                Text("高性能").tag(3)
+                Text("最大性能").tag(4)
+                Text("カスタム").tag(5)
+            }
+            if memory == 5 {
+                Stepper("画像キャッシュ上限 \(mb) MiB",value:$mb,in:16...512,step:16)
+                Slider(value:Binding(get:{ Double(mb) },set:{ mb = Int($0) }),in:16...512,step:16)
+            }
+            Picker("自動負荷調整",selection:Binding(get:{ adaptive ? priority : 4 },set:{ choice in
+                adaptive = choice != 4
+                if adaptive { priority = choice }
+            })) {
+                Text("バランス優先").tag(0)
+                Text("FPS優先").tag(1)
+                Text("画質優先").tag(2)
+                Text("コメント表示数優先").tag(3)
+                Text("自動負荷調整OFF").tag(4)
+            }
+            Picker("実測FPSと表示件数",selection:Binding(get:{ monitor < 0 ? (showFPS ? 1 : 0) : monitor },
+                    set:{ monitor = $0; showFPS = $0 > 0 })) {
+                Text("非表示").tag(0)
+                Text("簡易表示").tag(1)
+                Text("詳細表示").tag(2)
+                Text("開発者向け表示").tag(3)
+            }
+            Button("診断結果をJSONで書き出す") {
+                guard let data = NCODiagnostics.shared.export() else {
+                    message = "モニターを有効にして、数秒間再生してからお試しください。"
+                    return
+                }
+                message = ""
+                document = NCODiagnosticDocument(data)
+                exporting = true
+            }
+            .fileExporter(isPresented:$exporting,document:document,contentType:.json,
+                          defaultFilename:"Shirox-v8-diagnostics") { result in
+                document = nil
+                if case .failure = result { message = "診断ファイルを保存できませんでした。" }
+                else { message = "診断ファイルを保存しました。" }
+            }
+            Button("診断履歴を消去") {
+                NCODiagnostics.shared.clear()
+                message = "診断履歴を消去しました。"
+            }
+            if !message.isEmpty { Text(message).font(.caption) }
+        } header: { Text("パフォーマンス") } footer: {
+            Text("PC版準拠の画像予算は端末とプロセスの余裕に合わせて制限します。負荷調整OFFでもメモリ保護は有効です。表示中のみ毎秒計測し、直近300サンプルを保管します。投稿本文、作品名、認証情報は記録しません。— は未計測です。")
         }
     }
 }
@@ -275,7 +352,6 @@ private struct NCODensity: View {
     @AppStorage("nco.overlap") private var overlap = false
     @AppStorage("nco.full") private var full = false
     @AppStorage("nco.spacing") private var spacing = 3.0
-    @AppStorage("nco.adaptive") private var adaptive = true
     @AppStorage("nco.preset") private var preset = 50
 
     var body: some View {
@@ -323,7 +399,6 @@ private struct NCODensity: View {
                 }
                 NCOPercent(title:"画面使用率",value:$coverage)
             }
-            Toggle("再生優先の自動負荷調整", isOn: $adaptive).switchTint()
         } header: {
             Text("表示密度")
         } footer: {
