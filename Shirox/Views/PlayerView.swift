@@ -707,7 +707,8 @@ struct PlayerView: View {
             // watched somewhere: Picture in Picture, AirPlay, a TV the phone mirrors to, a cast.
             if !UserDefaults.standard.bool(forKey: "playerPlayInBackground"), isPlaying,
                !castManager.isConnected, !Self.isAirPlayRouteActive, !externalDisplayConnected,
-               !MPVPictureInPicture.shared.busy, !PlayerPresenter.shared.isPlayerHiddenForPictureInPicture {
+               !MPVPictureInPicture.shared.busy, !NCOPiPLifecycle.shared.ownsPlayback,
+               !PlayerPresenter.shared.isPlayerHiddenForPictureInPicture {
                 Logger.shared.log("[Player] Left the app; pausing (Play in Background is off)", type: "Player")
                 togglePlayPause()
             }
@@ -740,7 +741,7 @@ struct PlayerView: View {
             // resign-active never set backgroundedAt, so it reads 0 and we take the cheap path.
             let suspendedFor = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
             backgroundedAt = nil
-            if MPVPictureInPicture.shared.busy { return }
+            if MPVPictureInPicture.shared.busy || NCOPiPLifecycle.shared.ownsPlayback { return }
             // Once iOS suspends us the forward buffer is evicted and the source dies — a
             // streaming CDN URL expires, a download's localhost HLS proxy loses its sockets. A
             // PAUSED player has no stall watchdog (it never enters .waitingToPlayAtSpecifiedRate),
@@ -2459,12 +2460,13 @@ struct PlayerView: View {
         inactivePauseTask?.cancel()
         inactivePauseTask = nil
         guard pauseWhenInactive, isPlaying, engine != nil, !MPVPictureInPicture.shared.busy,
+              !NCOPiPLifecycle.shared.ownsPlayback,
               !castManager.isConnected, !Self.isAirPlayRouteActive else { return }
         inactivePauseTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled,
                   UIApplication.shared.applicationState == .inactive,
-                  isPlaying, !castManager.isConnected, let engine else { return }
+                  !NCOPiPLifecycle.shared.ownsPlayback, isPlaying, !castManager.isConnected, let engine else { return }
             engine.pause()
             isPlaying = false
             pausedForInactive = true
@@ -4902,7 +4904,19 @@ struct VideoLayerView: UIViewRepresentable {
         var lastPipTrigger: Int = 0
         var manualNative = false
         var possible: NSKeyValueObservation?
+        private var ownsNative = false
+        @MainActor func beginNative(_ controller: AVPictureInPictureController) -> Bool {
+            guard pipController === controller else { return false }
+            guard !ownsNative else { return true }
+            guard MPVPictureInPicture.shared.setNative(true) else { return false }
+            ownsNative = true
+            NCOPiPLifecycle.shared.beginning(controller)
+            return true
+        }
         @MainActor func finishNative() {
+            guard ownsNative else { return }
+            ownsNative = false
+            if let pipController { NCOPiPLifecycle.shared.ended(pipController) }
             possible = nil
             if manualNative { pipController = nil }
             manualNative = false
@@ -4918,27 +4932,15 @@ struct VideoLayerView: UIViewRepresentable {
                 self.finishNative()
             }
         }
-        private var foregroundObserver: NSObjectProtocol?
-
-        override init() {
-            super.init()
-            foregroundObserver = NotificationCenter.default.addObserver(
-                forName: UIApplication.didBecomeActiveNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                guard let self else { return }
-                // Not while the app is being used under Picture in Picture.
-                guard !MainActor.assumeIsolated({ PlayerPresenter.shared.isPlayerHiddenForPictureInPicture }) else { return }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    self.pipController?.stopPictureInPicture()
-                }
+        func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
+            MainActor.assumeIsolated {
+                if !beginNative(controller) { controller.stopPictureInPicture() }
             }
         }
 
-        deinit {
-            if let obs = foregroundObserver {
-                NotificationCenter.default.removeObserver(obs)
+        func pictureInPictureControllerWillStopPictureInPicture(_ controller: AVPictureInPictureController) {
+            MainActor.assumeIsolated {
+                if pipController === controller { NCOPiPLifecycle.shared.stopping(controller) }
             }
         }
 
@@ -4947,14 +4949,23 @@ struct VideoLayerView: UIViewRepresentable {
         func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
             DispatchQueue.main.async {
                 guard self.pipController === pictureInPictureController else { return }
+                guard self.beginNative(pictureInPictureController) else {
+                    pictureInPictureController.stopPictureInPicture()
+                    return
+                }
                 NCODiagnostics.shared.picture.controller = "通常再生中"
-                PlayerPresenter.shared.hidePlayerForPictureInPicture()
+                NCOPiPLifecycle.shared.started(pictureInPictureController)
             }
         }
 
         func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
             DispatchQueue.main.async {
+                guard self.pipController === pictureInPictureController, self.ownsNative else {
+                    completionHandler(false)
+                    return
+                }
+                NCOPiPLifecycle.shared.stopping(pictureInPictureController)
                 PlayerPresenter.shared.restorePlayerFromPictureInPicture(completion: completionHandler)
             }
         }
@@ -4962,6 +4973,7 @@ struct VideoLayerView: UIViewRepresentable {
         func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
             DispatchQueue.main.async {
                 guard self.pipController === pictureInPictureController else { return }
+                guard self.ownsNative else { return }
                 self.finishNative()
                 PlayerPresenter.shared.pictureInPictureDidStop()
             }
@@ -4998,7 +5010,7 @@ struct VideoLayerView: UIViewRepresentable {
                 context.coordinator.pipController?.stopPictureInPicture()
             } else {
                 guard let controller = owner.pipController else { return }
-                guard MPVPictureInPicture.shared.setNative(true) else { return }
+                guard owner.beginNative(controller) else { return }
                 owner.manualNative = useComposite
                 controller.canStartPictureInPictureAutomaticallyFromInline = false
                 if controller.isPictureInPicturePossible {
@@ -5370,6 +5382,7 @@ class PlayerHostingController<Content: View>: UIHostingController<Content> {
     }
 
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation {
+        if let side = PlayerPresenter.shared.restoringOrientation, side != .unknown { return side }
         // Only steer the presentation when Force Landscape is on. UIKit consults this whenever
         // the current orientation isn't in supportedInterfaceOrientations — so returning a
         // landscape side unconditionally forced a landscape player on a user who had the feature

@@ -2,6 +2,7 @@
 import SwiftUI
 import UIKit
 import QuartzCore
+import CoreText
 
 struct NCOOverlay: View {
     let episode: NCOEpisode
@@ -231,6 +232,38 @@ private struct NCOCanvas: UIViewRepresentable {
     static func dismantleUIView(_ view: NCOSurface, coordinator: ()) { view.stop() }
 }
 
+// Format and rasterize off the display link. A completed image is published
+// once per sample without measuring or laying out a multiline UIKit label.
+private enum NCOHUD {
+    static let queue = DispatchQueue(label:"Shirox.NCO.Monitor",qos:.utility)
+    static func image(_ stats: NCOStats, mode: Int, size: CGSize, scale: CGFloat) -> CGImage? {
+        guard size.width > 14, size.height > 12, scale > 0 else { return nil }
+        let text = NSAttributedString(string:stats.text(mode),attributes:[
+            NSAttributedString.Key(kCTFontAttributeName as String):
+                CTFontCreateWithName("HelveticaNeue-Medium" as CFString,mode == 3 ? 10 : 12,nil),
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String):CGColor(gray:1,alpha:1)
+        ])
+        let setter = CTFramesetterCreateWithAttributedString(text)
+        let range = CFRange(location:0,length:0)
+        let maxText = CGSize(width:size.width-12,height:size.height-10)
+        let fit = CTFramesetterSuggestFrameSizeWithConstraints(setter,range,nil,maxText,nil)
+        let width = Int(ceil(min(size.width,ceil(fit.width)+14)*scale))
+        let height = Int(ceil(min(size.height,ceil(fit.height)+12)*scale))
+        guard width > 0, height > 0, width <= 8192, height <= 8192,
+              let context = CGContext(data:nil,width:width,height:height,bitsPerComponent:8,bytesPerRow:0,
+                  space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.scaleBy(x:scale,y:scale)
+        let rect = CGRect(x:0,y:0,width:CGFloat(width)/scale,height:CGFloat(height)/scale)
+        context.setFillColor(gray:0,alpha:0.65)
+        context.addPath(CGPath(roundedRect:rect,cornerWidth:6,cornerHeight:6,transform:nil))
+        context.fillPath()
+        let path = CGPath(rect:rect.insetBy(dx:6,dy:5),transform:nil)
+        CTFrameDraw(CTFramesetterCreateFrame(setter,range,path,nil),context)
+        return context.makeImage()
+    }
+}
+
 private final class NCOSurface: UIView {
     private struct Active {
         let id: String
@@ -276,7 +309,9 @@ private final class NCOSurface: UIView {
     private var aspect = 16.0 / 9
     private var checked: CFTimeInterval = 0
     private let viewport = UIView()
-    private let counter = UILabel()
+    private let counter = CALayer()
+    private var hudRevision = 0
+    private var hudBusy = false
     private var requested = 0
     private var clock = NCOPlaybackClock()
     private var pixelScale: CGFloat = 1
@@ -336,6 +371,7 @@ private final class NCOSurface: UIView {
         }
         episodeKey = key
         self.engine = engine
+        if self.style?.monitor != style.monitor || newEpisode { clearHUD() }
         self.style = style
         if newFeed || modeChanged || newEpisode {
             self.snapshot = feed
@@ -355,21 +391,74 @@ private final class NCOSurface: UIView {
         }
         forceRefresh = true
         checked = 0
-        counter.isHidden = style.monitor == 0
-        counter.numberOfLines = 0
-        counter.textAlignment = style.monitor == 1 ? .center : .left
-        counter.font = .monospacedDigitSystemFont(ofSize:style.monitor == 3 ? 10 : 12,weight:.semibold)
         if viewport.superview == nil {
             viewport.clipsToBounds = true
             addSubview(viewport)
             textures.setBudget(pixelLimit * 2)
-            counter.textColor = .white
-            counter.backgroundColor = UIColor.black.withAlphaComponent(0.65)
-            counter.layer.cornerRadius = 6
-            counter.clipsToBounds = true
-            addSubview(counter)
+            layer.addSublayer(counter)
+            NotificationCenter.default.addObserver(self,selector:#selector(updatePiPVisibility),
+                name:NCOPiPLifecycle.visibilityChanged,object:nil)
+            updatePiPVisibility()
             NotificationCenter.default.addObserver(self,selector:#selector(lowMemory),
                 name:UIApplication.didReceiveMemoryWarningNotification,object:nil)
+        }
+    }
+
+    private func clearHUD() {
+        hudRevision &+= 1
+        counter.isHidden = true
+        counter.contents = nil
+        meter = NCOFrameMeter()
+    }
+
+    @objc private func updatePiPVisibility() {
+        let hidden = NCOPiPLifecycle.shared.hidesInline
+        link?.isPaused = hidden
+        guard hidden != viewport.isHidden else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        viewport.isHidden = hidden
+        clearHUD()
+        if hidden {
+            for backing in pcLayers.values { recycle(backing.layer) }
+            pcLayers.removeAll(keepingCapacity:true)
+            clearCustom()
+            textures.clear()
+            pc.suspendInline()
+        } else {
+            clock = NCOPlaybackClock()
+            lastFrame = 0
+            returningFromPiP = true
+            forceRefresh = true
+        }
+    }
+
+    private func drawHUD(_ stats: NCOStats, mode: Int) {
+        guard !hudBusy, mode > 0, !viewport.isHidden else { return }
+        let origin = CGPoint(x:safeAreaInsets.left+10,y:safeAreaInsets.top+8)
+        let size = CGSize(width:bounds.width-origin.x-10,height:bounds.height-origin.y-4)
+        let scale = traitCollection.displayScale
+        let revision = hudRevision
+        let viewSize = bounds.size
+        hudBusy = true
+        NCOHUD.queue.async { [weak self] in
+            let image = autoreleasepool { NCOHUD.image(stats,mode:mode,size:size,scale:scale) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.hudBusy = false
+                guard let image, self.hudRevision == revision, self.window != nil,
+                      self.bounds.size == viewSize, self.style?.monitor == mode,
+                      !self.viewport.isHidden else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.counter.contentsScale = scale
+                self.counter.contents = image
+                self.counter.frame = CGRect(origin:origin,size:CGSize(
+                    width:CGFloat(image.width)/scale,height:CGFloat(image.height)/scale))
+                self.counter.isHidden = false
+                CATransaction.commit()
+            }
         }
     }
 
@@ -382,12 +471,14 @@ private final class NCOSurface: UIView {
         meter = NCOFrameMeter()
         display.add(to: .main, forMode: .common)
         link = display
+        updatePiPVisibility()
     }
 
     func stop() {
         link?.invalidate()
         link = nil
-        pc.reset("画面離脱")
+        clearHUD()
+        if !viewport.isHidden { pc.reset("画面離脱") }
         forceRefresh = true
     }
 
@@ -443,10 +534,10 @@ private final class NCOSurface: UIView {
                     n + (row.time+span*(row.placement == .scroll ? 1 : 0.6)>t ? 1 : 0)
                 }
             }
-            stats.beforeNG = eligible(snapshot.beforeNG ?? rows)
             stats.eligible = eligible(rows)
+            stats.beforeNG = snapshot.beforeNG.map(eligible) ?? stats.eligible
             stats.activeBytes = pixelCost*4
-            let memory = NCOMemory.sample()
+            let memory = NCOMemory.sample(footprint:style.monitor >= 3)
             stats.available = memory.available; stats.footprint = memory.footprint
         }
         stats.target = target; stats.media = t; stats.rate = rate
@@ -459,17 +550,13 @@ private final class NCOSurface: UIView {
         stats.warmCostMS = NCODiagnostics.shared.warmCost
         stats.warmFrames = NCODiagnostics.shared.warmFrames
         NCODiagnostics.shared.append(stats)
-        counter.text = stats.text(style.monitor)
-        let x = safeAreaInsets.left+10, y = safeAreaInsets.top+8
-        let preferred = counter.sizeThatFits(CGSize(width:max(1,bounds.width-x-10),height:bounds.height))
-        counter.frame = CGRect(x:x,y:y,width:min(bounds.width-x,preferred.width+12),
-                               height:min(bounds.height-y,preferred.height+10))
+        drawHUD(stats,mode:style.monitor)
     }
 
     @objc private func tick() {
         guard let engine, let style, bounds.width > 0, bounds.height > 0 else { return }
         guard let link, let screen = window?.screen else { return }
-        if MPVPictureInPicture.shared.isActive { returningFromPiP = true; return }
+        guard !viewport.isHidden else { return }
         let playing = engine.timeControl == .playing
         let target = playing ? NCODisplayPolicy.fps(style.fps,maximum:screen.maximumFramesPerSecond) : 10
         if requested != target {

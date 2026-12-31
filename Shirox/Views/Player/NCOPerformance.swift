@@ -76,11 +76,12 @@ struct NCOMemory {
     var footprint: Int?
     var ram: Int
 
-    static func sample() -> Self {
+    static func sample(footprint: Bool = true) -> Self {
         var state = Self(ram:Int(ProcessInfo.processInfo.physicalMemory))
         #if os(iOS)
         let free = Int(os_proc_available_memory())
         if free > 0 { state.available = free }
+        guard footprint else { return state }
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
         let capacity = Int(count)
@@ -202,6 +203,61 @@ struct NCOPiPStatus: Codable {
     }
 }
 
+// Independent of UIView / AVKit so timing permutations can be replayed.
+// Inactive alone (e.g. Control Center) is never a trip to the background.
+struct NCOPiPReturn {
+    enum Phase { case idle, starting, playing, restoring, stopping }
+    private(set) var phase = Phase.idle
+    private(set) var background = false
+    private(set) var trip = false
+    private(set) var generation = 0
+    var hidesInline: Bool { phase == .playing || phase == .restoring || phase == .stopping }
+    mutating func begin() {
+        guard phase == .idle else { return }
+        generation &+= 1
+        phase = .starting
+        trip = background
+    }
+    mutating func didStart() {
+        begin()
+        if phase == .starting { phase = .playing }
+    }
+    mutating func didEnterBackground() {
+        background = true
+        if phase == .starting || phase == .playing || phase == .restoring { trip = true }
+    }
+    mutating func didActivate() { background = false }
+
+    // A disabled switch consumes this return as well. Turning it back on in
+    // the foreground must not end a manual PiP without another round trip.
+    mutating func claim(enabled: Bool, foreground: Bool) -> Bool {
+        guard phase == .playing, trip, !background, foreground else { return false }
+        trip = false
+        guard enabled else { return false }
+        phase = .restoring
+        return true
+    }
+    mutating func restored(_ token: Int, success: Bool, foreground: Bool) -> Bool {
+        guard generation == token, phase == .restoring else { return false }
+        guard success, foreground, !background else {
+            phase = .playing
+            if !foreground || background { trip = true }
+            return false
+        }
+        phase = .stopping
+        return true
+    }
+    mutating func willStop() {
+        if phase != .idle { phase = .stopping }
+        trip = false
+    }
+    mutating func end() {
+        generation &+= 1
+        phase = .idle
+        trip = false
+    }
+}
+
 // One owner for native, manual and prewarmed PiP. Obsolete timeouts and
 // callbacks may not publish a sample into the next session.
 struct NCOPiPSession {
@@ -308,6 +364,13 @@ struct NCOFrameMeter {
     private var previous = 0.0
     private var sum = 0.0, render = 0.0, maximum = 0.0
     private var count = 0
+    private var largest = 0.0, second = 0.0
+    private var missed = 0
+    private mutating func resetWindow() {
+        delta.removeAll(keepingCapacity:true)
+        sum = 0; render = 0; maximum = 0; count = 0
+        largest = 0; second = 0; missed = 0
+    }
     mutating func recordRender(_ ms: Double) {
         render += ms
         maximum = max(ms,maximum)
@@ -316,25 +379,28 @@ struct NCOFrameMeter {
     mutating func update(_ now: Double, target: Int, stats: inout NCOStats) -> Bool {
         defer { previous = now }
         guard previous > 0, now > previous, now-previous < 2 else {
-            delta.removeAll(keepingCapacity:true); sum = 0; render = 0; maximum = 0; count = 0
+            resetWindow()
             return false
         }
         let dt = now-previous
         sum += dt
         delta.append(dt)
+        if dt > largest { second = largest; largest = dt }
+        else if dt > second { second = dt }
+        missed += max(0,Int((dt*Double(target)).rounded())-1)
         guard sum >= 1 else { return false }
-        delta.sort(by:>)
         let n = max(1,(delta.count+99)/100)
         stats.frameMS = 1000*sum/Double(delta.count)
         stats.fps = Double(delta.count)/sum
-        stats.minimum = 1/delta[0]
-        stats.worstMS = delta[0]*1000
-        stats.low = Double(n)/delta.prefix(n).reduce(0,+)
-        stats.missed = delta.reduce(0) { $0 + max(0,Int(($1*Double(target)).rounded())-1) }
+        stats.minimum = 1/largest
+        stats.worstMS = largest*1000
+        // Up to 200 samples the slowest 1% is just one or two frames.
+        let tail = n == 1 ? largest : n == 2 ? largest+second : delta.sorted(by:>).prefix(n).reduce(0,+)
+        stats.low = Double(n)/tail
+        stats.missed = missed
         stats.renderMeanMS = count > 0 ? render/Double(count) : nil
         stats.renderMaxMS = count > 0 ? maximum : nil
-        delta.removeAll(keepingCapacity:true)
-        sum = 0; render = 0; maximum = 0; count = 0
+        resetWindow()
         return true
     }
 }

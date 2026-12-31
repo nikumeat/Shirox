@@ -239,7 +239,7 @@ private final class NCOImagePool {
     private var mode = -1
     private var lastMB = 0
     private var wasWarm = false
-    private var memory = NCOMemory.sample()
+    private var memory = NCOMemory.sample(footprint:false)
     private(set) var revision = 0
     private var paintMS: Double?
     var busy: Bool { worker != nil }
@@ -259,6 +259,10 @@ private final class NCOImagePool {
         reserved = 0
         revision += 1
     }
+    func suspend() {
+        cancel()
+        evict(to:0) // keep pinned glyphs for a quick return
+    }
     func clear() {
         cancel()
         tiles.removeAll()
@@ -274,7 +278,7 @@ private final class NCOImagePool {
         batch = warming ? 64 : max(8,48-4*pressure)
         if now-refresh > 1 || mode != style.memoryMode || lastMB != style.memoryMB || wasWarm != warming {
             refresh = now; mode = style.memoryMode; lastMB = style.memoryMB; wasWarm = warming
-            memory = NCOMemory.sample()
+            memory = NCOMemory.sample(footprint:style.monitor >= 3 && !warming)
             limit = memory.budget(mode:mode,custom:lastMB,used:used,pip:pip,warming:warming,warning:now<warningUntil)
             if used+reserved > limit { evict(to:max(0,limit-reserved)) }
             // Prune metadata as well as bitmaps on long sessions.
@@ -461,6 +465,15 @@ final class NCOPCScene {
         stats.resets += 1; stats.resetReason = reason
         changed = true
         stateRevision += 1
+    }
+    // Preserve the feed and nearby layouts without keeping speculative
+    // raster work alive under PiP. No pressure penalty on the next frame.
+    func suspendInline() {
+        guard !pip else { return }
+        for b in pending.keys { cancel(b) }
+        pool.suspend()
+        changed = true
+        stableUntil = -.infinity
     }
     func memoryWarning() {
         pool.pressure()

@@ -7,6 +7,8 @@ struct Tests {
         testV6Placement()
         testV8Policy()
         testV9Control()
+        testV10Foreground()
+        testV10Meter()
         testV7Ranges()
         #if os(macOS)
         await testV7Library()

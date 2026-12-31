@@ -263,7 +263,7 @@ private struct NCOPerformanceControls: View {
                 exporting = true
             }
             .fileExporter(isPresented:$exporting,document:document,contentType:.json,
-                          defaultFilename:"Shirox-v9-diagnostics") { result in
+                          defaultFilename:"Shirox-v10-diagnostics") { result in
                 document = nil
                 if case .failure = result { message = "診断ファイルを保存できませんでした。" }
                 else { message = "診断ファイルを保存しました。" }
@@ -281,6 +281,7 @@ private struct NCOPerformanceControls: View {
 
 private struct NCOPiPControls: View {
     @AppStorage("nco.pip.inherit") private var inherit = true
+    @AppStorage("nco.pip.autoReturn") private var autoReturn = true
     @AppStorage("nco.pip.auto") private var autoPiP = true
     @AppStorage("nco.pip.enabled") private var enabled = true
     @AppStorage("nco.pip.scale") private var scale = 1.0
@@ -290,6 +291,7 @@ private struct NCOPiPControls: View {
     @AppStorage("nco.pip.fps") private var fps = 0
     var body: some View {
         Section {
+            Toggle("アプリ復帰時に自動でPiPを終了",isOn:$autoReturn).switchTint()
             Toggle("PiPにコメントを合成",isOn:$enabled).switchTint()
             if enabled {
                 Toggle("自動コメント付きPiP",isOn:$autoPiP).switchTint()
@@ -308,7 +310,7 @@ private struct NCOPiPControls: View {
                 }
             }
         } header: { Text("ピクチャインピクチャ（PiP）") } footer: {
-            Text("自動開始にはiOSの「ピクチャインピクチャを自動的に開始」も有効にしてください。合成の準備中は電力消費が増えます。PiPのFPSは独立設定です。")
+            Text("自動復帰は通常PiPとコメント付きPiPの両方に適用されます。ホームや他のアプリから戻ると、同じプレイヤーで続きを再生します。自動開始にはiOSの「ピクチャインピクチャを自動的に開始」も有効にしてください。合成の準備中は電力消費が増えます。PiPのFPSは独立設定です。")
         }
     }
 }

@@ -318,6 +318,7 @@ func testV9Admission() async {
             size = CGSize(width:360,height:640)
             await settle(8.5)
             verifyStream(restored == ids)
+            if !pip { scene.suspendInline() }
             scene.reconstruct("PiP復帰")
             await settle(8.5)
             verifyStream(restored == ids)
@@ -327,3 +328,108 @@ func testV9Admission() async {
     print("v9 50/76 admission, scrolling, fixed, refresh, seek, resize, PiP scenes passed")
 }
 #endif
+
+// These are deterministic notifications, not AVKit callbacks from a device.
+func testV10Foreground() {
+    var state = NCOPiPReturn()
+    func expectNoStop() {
+        verifyStream(!state.claim(enabled:true,foreground:true))
+    }
+    for _ in 0..<100 {
+        // Manual start. Inactive -> active, including an open control center,
+        // never includes a background notification.
+        state.begin()
+        verifyStream(!state.hidesInline)
+        state.didStart()
+        verifyStream(state.hidesInline)
+        state.didActivate()
+        expectNoStop()
+        state.didEnterBackground()
+        state.didEnterBackground()
+        expectNoStop()
+        state.didActivate()
+        verifyStream(!state.claim(enabled:true,foreground:false))
+        verifyStream(state.claim(enabled:true,foreground:true))
+        let token = state.generation
+        state.didActivate()
+        expectNoStop()
+        verifyStream(state.restored(token,success:true,foreground:true))
+        verifyStream(!state.restored(token,success:true,foreground:true))
+        state.willStop()
+        verifyStream(state.hidesInline)
+        state.end()
+        verifyStream(!state.hidesInline)
+
+        // Automatic start after background, quick return before didStart.
+        state.didEnterBackground()
+        state.begin()
+        state.didActivate()
+        expectNoStop()
+        state.didStart()
+        verifyStream(state.claim(enabled:true,foreground:true))
+        verifyStream(!state.restored(token,success:true,foreground:true))
+        // The user switches away again during presentation.
+        state.didEnterBackground()
+        verifyStream(!state.restored(state.generation,success:true,foreground:false))
+        state.didActivate()
+        verifyStream(state.claim(enabled:true,foreground:true))
+        verifyStream(state.restored(state.generation,success:true,foreground:true))
+        state.end()
+
+        // Automatic start while leaving, OFF consumes the trip without
+        // re-enabling the inline surface. Subsequent deliberate re-entry works.
+        state.begin()
+        state.didEnterBackground()
+        state.didStart()
+        state.didActivate()
+        verifyStream(!state.claim(enabled:false,foreground:true) && state.hidesInline)
+        state.didActivate()
+        expectNoStop()
+        state.didEnterBackground()
+        state.didActivate()
+        verifyStream(state.claim(enabled:true,foreground:true))
+        verifyStream(!state.restored(state.generation,success:false,foreground:true))
+        verifyStream(state.hidesInline)
+        expectNoStop()
+        state.willStop()
+        state.end()
+
+        // System restore beats the scheduled auto return, then immediate restart.
+        state.didStart()
+        state.didEnterBackground()
+        state.didActivate()
+        state.willStop()
+        expectNoStop()
+        state.end()
+        state.begin()
+        state.didStart()
+        expectNoStop()
+        state.end()
+        verifyStream(state.phase == .idle && !state.hidesInline)
+    }
+    print("v10 foreground: 100 cycles of manual, auto, late start, interruptions, OFF, retry and immediate restart passed")
+}
+
+func testV10Meter() {
+    for hz in [30,60,90,120,240] {
+        var meter = NCOFrameMeter(), stats = NCOStats()
+        var now = 1.0
+        _ = meter.update(now,target:hz,stats:&stats)
+        var intervals:[Double] = []
+        for k in 1...hz*3 {
+            let previous = now
+            now += Double(k%37 == 0 ? 3 : k%23 == 0 ? 2 : 1)/Double(hz)
+            intervals.append(now-previous)
+            meter.recordRender(Double(k%5))
+            if !meter.update(now,target:hz,stats:&stats) { continue }
+            let sorted = intervals.sorted(by:>)
+            let n = max(1,(sorted.count+99)/100)
+            let low = Double(n)/sorted.prefix(n).reduce(0,+)
+            let missed = sorted.reduce(0) { $0 + max(0,Int(($1*Double(hz)).rounded())-1) }
+            verifyStream(abs((stats.low ?? -1)-low) < 1e-6)
+            verifyStream(stats.missed == missed && stats.minimum == 1/sorted[0])
+            intervals.removeAll()
+        }
+    }
+    print("v10 HUD: 1% low, minimum and missed frames match sorted reference at 30/60/90/120/240 Hz")
+}

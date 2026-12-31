@@ -49,6 +49,11 @@ final class PlayerPresenter: ObservableObject {
     private var pictureInPicturePlayer: UIViewController?
     /// Between Picture in Picture asking for the player back and it being on screen again.
     private var isRestoringFromPictureInPicture = false
+    private var restoreCallbacks: [(Bool) -> Void] = []
+    private var savedPlayerMask: UIInterfaceOrientationMask = .allButUpsideDown
+    var restoringOrientation: UIInterfaceOrientation? {
+        isRestoringFromPictureInPicture ? trackedPlayerOrientation : nil
+    }
     /// Last interface orientation observed during a player session via device-orientation notifications.
     private var trackedPlayerOrientation: UIInterfaceOrientation = .portrait
     private var orientationObserver: NSObjectProtocol?
@@ -169,6 +174,7 @@ final class PlayerPresenter: ObservableObject {
             }
         }
 
+        NCOPiPLifecycle.shared.bind(topVC.viewIfLoaded?.window)
         self.playerVC = hostingController
 
         // Set the lock before presentation so supportedInterfaceOrientations is correct
@@ -224,6 +230,10 @@ final class PlayerPresenter: ObservableObject {
         guard pictureInPicturePlayer == nil, UIApplication.shared.applicationState == .active,
               let player = playerVC, player.presentingViewController != nil, !player.isBeingDismissed else { return }
         pictureInPicturePlayer = player
+        savedPlayerMask = orientationLock
+        if let side = player.viewIfLoaded?.window?.windowScene?.interfaceOrientation, side != .unknown {
+            trackedPlayerOrientation = side
+        }
         if trackedPlayerOrientation.isLandscape {
             UserDefaults.standard.set(trackedPlayerOrientation.rawValue, forKey: "lastLandscapeOrientation")
         }
@@ -234,25 +244,69 @@ final class PlayerPresenter: ObservableObject {
         player.dismiss(animated: true)
     }
 
-    /// Picture in Picture's button back to the app: the same player, still playing, on screen
-    /// again.
-    func restorePlayerFromPictureInPicture(completion: @escaping (Bool) -> Void) {
+    /// System and automatic return can arrive during the same dismissal.
+    /// Present once and acknowledge each AVKit completion exactly once.
+    func restorePlayerFromPictureInPicture(automatic: Bool = false, completion: @escaping (Bool) -> Void) {
         guard let player = pictureInPicturePlayer else { return completion(true) }
-        guard let top = Self.findTopViewController() else { return completion(false) }
+        restoreCallbacks.append(completion)
+        guard !isRestoringFromPictureInPicture else { return }
         isRestoringFromPictureInPicture = true
-        let forceLandscape = UserDefaults.standard.bool(forKey: "forceLandscape")
-        orientationLock = forceLandscape ? .landscape : .allButUpsideDown
-        trackedPlayerOrientation = snapshotCurrentOrientation()
-        startTrackingOrientation()
-        if forceLandscape && UserDefaults.standard.bool(forKey: "autoRotateForcedLandscape") {
-            startLandscapeRotationTracking()
+        tryRestore(player,automatic:automatic,attempt:0)
+    }
+
+    private func tryRestore(_ player: UIViewController, automatic: Bool, attempt: Int) {
+        guard pictureInPicturePlayer === player, isRestoringFromPictureInPicture else { return }
+        let window = NCOPiPLifecycle.shared.window
+        let root = window?.rootViewController
+        let top = root.flatMap { Self.findTopViewController($0) }
+        if automatic && (UIApplication.shared.applicationState != .active ||
+                         window?.windowScene?.activationState == .background) {
+            completeRestore(false)
+            return
         }
+        guard let top, top !== player, !player.isBeingDismissed, player.presentingViewController == nil,
+              !top.isBeingPresented, !top.isBeingDismissed, top.presentedViewController == nil,
+              top.viewIfLoaded?.window === window else {
+            guard attempt < 30 else { completeRestore(false); return }
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.05) { [weak self, weak player] in
+                if let player { self?.tryRestore(player,automatic:automatic,attempt:attempt+1) }
+            }
+            return
+        }
+        orientationLock = savedPlayerMask
         player.modalPresentationStyle = .fullScreen
-        top.present(player, animated: true) { [weak self] in
-            self?.pictureInPicturePlayer = nil
-            self?.isRestoringFromPictureInPicture = false
-            completion(true)
+        top.present(player,animated:!automatic) { [weak self,weak player] in
+            guard let self, let player, self.pictureInPicturePlayer === player,
+                  self.isRestoringFromPictureInPicture else { return }
+            self.pictureInPicturePlayer = nil
+            self.startTrackingOrientation()
+            if UserDefaults.standard.bool(forKey:"forceLandscape") &&
+                UserDefaults.standard.bool(forKey:"autoRotateForcedLandscape") {
+                self.startLandscapeRotationTracking()
+            }
+            if let scene = player.viewIfLoaded?.window?.windowScene, #available(iOS 16, *),
+               scene.interfaceOrientation != self.trackedPlayerOrientation,
+               self.trackedPlayerOrientation != .unknown {
+                let side = UIInterfaceOrientationMask(rawValue:1 << self.trackedPlayerOrientation.rawValue)
+                if self.orientationLock.contains(side) {
+                    player.setNeedsUpdateOfSupportedInterfaceOrientations()
+                    scene.requestGeometryUpdate(.iOS(interfaceOrientations:side)) { _ in }
+                }
+            }
+            self.completeRestore(true)
         }
+        // UIKit can decline a presentation without calling its completion.
+        if player.presentingViewController == nil, pictureInPicturePlayer === player {
+            orientationLock = .portrait
+            completeRestore(false)
+        }
+    }
+
+    private func completeRestore(_ success: Bool) {
+        let callbacks = restoreCallbacks
+        restoreCallbacks.removeAll()
+        isRestoringFromPictureInPicture = false
+        for callback in callbacks { callback(success) }
     }
 
     /// Picture in Picture ended. Closed with its own button while the player was put away, the
@@ -264,6 +318,7 @@ final class PlayerPresenter: ObservableObject {
 
     private func closePictureInPicturePlayer() {
         pictureInPicturePlayer = nil
+        completeRestore(false)
         playerVC = nil
         sourceView = nil
         // The player's view is off screen, so its disappearing never comes; it stops on this.

@@ -143,6 +143,140 @@ final class MPVLayerHostView: NSView {
 import AVKit
 import CoreMedia
 
+// One foreground policy for both AVPlayerLayer and sample-buffer PiP. It
+// outlives SwiftUI's onDisappear when a manually started PiP puts the player away.
+@MainActor
+final class NCOPiPLifecycle: NSObject {
+    static let shared = NCOPiPLifecycle()
+    static let visibilityChanged = Notification.Name("Shirox.NCOInlineVisibility")
+    private(set) weak var window: UIWindow?
+    private weak var owner: AVPictureInPictureController?
+    private var state = NCOPiPReturn()
+    private var check: Task<Void,Never>?
+    var hasTrip: Bool { state.trip }
+    var hidesInline: Bool { state.hidesInline || MPVPictureInPicture.shared.waitingForMetal }
+    var ownsPlayback: Bool { state.phase != .idle }
+
+    override private init() {
+        super.init()
+        let center = NotificationCenter.default
+        for name in [UIScene.didEnterBackgroundNotification, UIApplication.didEnterBackgroundNotification] {
+            center.addObserver(self,selector:#selector(background(_:)),name:name,object:nil)
+        }
+        for name in [UIScene.didActivateNotification, UIApplication.didBecomeActiveNotification] {
+            center.addObserver(self,selector:#selector(activated(_:)),name:name,object:nil)
+        }
+    }
+
+    func bind(_ window: UIWindow?) {
+        guard let window else { return }
+        self.window = window
+        if owner == nil {
+            // Teardown may have released a native coordinator before didStop.
+            state.end()
+            state.didActivate()
+            publish()
+        }
+    }
+
+    // The player can be detached during PiP. Keep its original window, never
+    // the first connected scene (which may belong to another iPad window).
+    private func belongs(_ note: Notification) -> Bool {
+        guard let window else { return false }
+        if let scene = note.object as? UIScene { return window.windowScene === scene }
+        return true
+    }
+    private var foreground: Bool {
+        guard let window, !window.isHidden, window.alpha > 0, window.rootViewController != nil,
+              UIApplication.shared.applicationState == .active else { return false }
+        if let scene = window.windowScene {
+            guard scene.activationState == .foregroundActive else { return false }
+            if let key = scene.windows.first(where: { $0.isKeyWindow && $0.windowLevel == .normal }),
+               key !== window { return false }
+        }
+        return true
+    }
+
+    @objc private func background(_ note: Notification) {
+        guard belongs(note) else { return }
+        state.didEnterBackground()
+        check?.cancel()
+        check = nil
+    }
+    @objc private func activated(_ note: Notification) {
+        guard belongs(note) else { return }
+        if let scene = window?.windowScene, scene.activationState == .background { return }
+        state.didActivate()
+        schedule()
+    }
+
+    func beginning(_ controller: AVPictureInPictureController) {
+        if owner === controller { return }
+        guard owner == nil else { return }
+        if state.phase != .idle {
+            state.end()
+            publish()
+        }
+        owner = controller
+        state.begin()
+    }
+    func started(_ controller: AVPictureInPictureController) {
+        beginning(controller)
+        guard owner === controller, state.phase == .starting else { return }
+        state.didStart()
+        publish()
+        if !state.trip && foreground { PlayerPresenter.shared.hidePlayerForPictureInPicture() }
+        schedule()
+    }
+    func stopping(_ controller: AVPictureInPictureController) {
+        guard owner === controller else { return }
+        state.willStop()
+        check?.cancel()
+        check = nil
+    }
+    func ended(_ controller: AVPictureInPictureController) {
+        guard owner === controller else { return }
+        owner = nil
+        check?.cancel()
+        check = nil
+        state.end()
+        publish()
+    }
+    func publish() {
+        NotificationCenter.default.post(name:Self.visibilityChanged,object:nil)
+    }
+
+    private func schedule() {
+        guard state.trip, state.phase == .playing, !state.background, let controller = owner else { return }
+        let token = state.generation
+        check?.cancel()
+        check = Task { @MainActor [weak self, weak controller] in
+            // Scene activation can precede the window becoming key or the
+            // AVKit start animation finishing. Never stop on a stale timer.
+            for _ in 0..<25 {
+                do { try await Task.sleep(nanoseconds:60_000_000) } catch { return }
+                guard let self, let controller, self.owner === controller,
+                      self.state.generation == token, self.state.phase == .playing else { return }
+                guard self.foreground, controller.isPictureInPictureActive else { continue }
+                let enabled = UserDefaults.standard.object(forKey:"nco.pip.autoReturn") as? Bool ?? true
+                guard self.state.claim(enabled:enabled,foreground:true) else { return }
+                // Retain the same hosting controller. Calling stop first can
+                // otherwise be interpreted as closing the episode altogether.
+                PlayerPresenter.shared.restorePlayerFromPictureInPicture(automatic:true) { [weak self,weak controller] ok in
+                    guard let self, let controller, self.owner === controller else { return }
+                    let active = self.foreground
+                    if self.state.restored(token,success:ok,foreground:active) {
+                        if controller.isPictureInPictureActive { controller.stopPictureInPicture() }
+                    } else if self.state.trip {
+                        self.schedule()
+                    }
+                }
+                return
+            }
+        }
+    }
+}
+
 /// Picture in Picture for the MPV engine. iOS takes only AVPlayer's picture or frames handed to an
 /// `AVSampleBufferDisplayLayer`, and mpv draws straight into Metal, so for Picture in Picture mpv
 /// moves to its software renderer, whose frames go into that layer, and back to Metal after.
@@ -206,6 +340,7 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
             if prepared { fail("自動PiPの合成映像が更新されていません。") }
             return
         }
+        if let controller { NCOPiPLifecycle.shared.beginning(controller) }
         leaving = true
         NCODiagnostics.shared.picture.controller = "自動移行中"
         if engine.rate > 0 { playbackRate = engine.rate }
@@ -225,7 +360,7 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
     }
 
     func becameActive() {
-        if prepared && leaving { finish() }
+        if prepared && leaving && !NCOPiPLifecycle.shared.hasTrip { finish() }
     }
 
     private func enableLiveMPV() -> Bool {
@@ -262,6 +397,7 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
     private(set) var isActive: Bool { get { sessionState.active } set { sessionState.active = newValue } }
     /// mpv is on its way back to Metal and the layer is waiting for its picture.
     private var isReturning = false
+    var waitingForMetal: Bool { isReturning }
 
     override init() {
         super.init()
@@ -470,6 +606,7 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
         NCODiagnostics.shared.picture.controller = "起動中"
         requestedStart = true
         possibleObservation = nil
+        NCOPiPLifecycle.shared.beginning(controller)
         controller.startPictureInPicture()
     }
 
@@ -483,6 +620,7 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
         controller?.canStartPictureInPictureAutomaticallyFromInline = false
         possibleObservation = nil
         controller?.delegate = nil
+        let finished = controller
         controller = nil
         composite?.stop()
         composite = nil
@@ -495,6 +633,7 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
         syncTimer = nil
         returnToMetal()
         engine = nil
+        if let finished { NCOPiPLifecycle.shared.ended(finished) }
     }
 
     /// mpv back on Metal, and this layer gone once mpv's picture is back under it: gone at once,
@@ -516,6 +655,7 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
         engine.endSoftwareOutput { [weak self] in
             guard let self else { return }
             self.isReturning = false
+            defer { NCOPiPLifecycle.shared.publish() }
             // Picture in Picture started again meanwhile, and has the layer now.
             guard !self.isStarting, !self.isActive, !self.prepared else { return }
             self.hideLayer()
@@ -650,7 +790,9 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
 
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         MainActor.assumeIsolated {
-            guard controller === pictureInPictureController, prepared else { return }
+            guard controller === pictureInPictureController else { return }
+            NCOPiPLifecycle.shared.beginning(pictureInPictureController)
+            guard prepared else { return }
             requestedStart = true
             possibleObservation = nil
             promote()
@@ -671,7 +813,7 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
                 detached = host
                 host.player = nil
             }
-            PlayerPresenter.shared.hidePlayerForPictureInPicture()
+            NCOPiPLifecycle.shared.started(pictureInPictureController)
         }
     }
 
@@ -686,7 +828,12 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
     /// mpv starts back to Metal as the window starts shrinking back, so its picture is there by
     /// the time the window has gone.
     nonisolated func pictureInPictureControllerWillStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        MainActor.assumeIsolated { if controller === pictureInPictureController { restoreVideoLayer(); returnToMetal() } }
+        MainActor.assumeIsolated {
+            guard controller === pictureInPictureController else { return }
+            NCOPiPLifecycle.shared.stopping(pictureInPictureController)
+            restoreVideoLayer()
+            returnToMetal()
+        }
     }
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
@@ -705,6 +852,7 @@ final class MPVPictureInPicture: NSObject, AVPictureInPictureSampleBufferPlaybac
                                                 restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
         MainActor.assumeIsolated {
             guard controller === pictureInPictureController else { return completionHandler(false) }
+            NCOPiPLifecycle.shared.stopping(pictureInPictureController)
             PlayerPresenter.shared.restorePlayerFromPictureInPicture(completion: completionHandler)
         }
     }
