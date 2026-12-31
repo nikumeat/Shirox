@@ -146,7 +146,7 @@ if (process.env.NCO_BENCH==="1") {
     const finish=performance.now();
     if(textures.length!==1000) throw Error("Need 1,000 distinct Japanese posts");
     console.log("japanese",real.length,"layout_ms",Math.round(gen-start),"raster_ms",Math.round(finish-gen));
-    for (const count of [100,300,500,1000]) {
+    for (const count of [100,200,300,500,1000]) {
         const canvas=createCanvas(960,540),c=canvas.getContext("2d");
         c.globalAlpha=.9;
         const samples=[];
