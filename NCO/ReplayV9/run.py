@@ -15,6 +15,8 @@ args = argparse.ArgumentParser()
 args.add_argument('json', type=Path)
 args.add_argument('--transitions', type=float, metavar='DENSE_SECOND',
                   help='Only test seek, resize, PiP scene and clock transitions')
+args.add_argument('--handoff', action='store_true',
+                  help='Only run the v10 inline/PiP render comparison for the reference episode')
 config = args.parse_args()
 parts = 'Client Match Programs Store Timeline Archive Boost Features Placement PC Performance'
 sources = [PLAYER/('NCO' + name + '.swift') for name in parts.split()]
@@ -32,6 +34,11 @@ with tempfile.TemporaryDirectory(prefix='nco-') as work:
         subprocess.run(['swiftc', '-I', work, *link, '-O', '-whole-module-optimization',
                         '-num-threads', '4', '-D', 'NCO_REPLAY', *sources, SHARED/'Headless.swift',
                         stream, HERE/harness, '-o', root/'coverage'], check=True, cwd=root)
+
+    if config.handoff:
+        compile_replay(PLAYER/'NCOPCStream.swift', HERE.parent/'ReplayV10/Swap.swift')
+        subprocess.run([root/'coverage'], check=True, cwd=root)
+        sys.exit(0)
 
     if config.transitions is not None:
         compile_replay(PLAYER/'NCOPCStream.swift', 'Transition.swift')
