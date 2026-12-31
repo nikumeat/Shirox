@@ -178,6 +178,8 @@ private final class NCOGroup {
             cursor += 1
         }
     }
+    var nextStart: Double { cursor < ordered.count ? ordered[cursor].start : .infinity }
+
     func upcoming(until tick: Double, _ visit: (NCOItem)->Bool) {
         var index = cursor
         while index < ordered.count && ordered[index].start <= tick {
@@ -276,14 +278,14 @@ private final class NCOImagePool {
         }
     }
 
-    private func evict(to target: Int, speculative: Bool = false) {
+    private func evict(to target: Int, protectFor: Double? = nil) {
         lastTrim = now
         trimFrame = frame
         guard used > target else { return }
         // Bulk eviction is infrequent. No list rebuilds in the display loop.
         let cold = tiles.values.filter {
             $0.image != nil && $0.pin < frame-1 && !$0.inFlight &&
-                (!speculative || $0.due < tick-5 || $0.due > tick+650)
+                (protectFor == nil || $0.due < tick-5 || $0.due > tick+(protectFor ?? 0))
         }
             .sorted { $0.lastUse < $1.lastUse }
         for tile in cold where used > target {
@@ -322,10 +324,13 @@ private final class NCOImagePool {
         if slot.invalid { return .invalid }
         if slot.image != nil { return .available }
         if slot.inFlight { return .waiting }
-        // Leave at least one third of the pool for near-term visible work.
-        let ceiling = visible ? limit : min(limit*9/10,limit*2/3+pins)
+        // A wide title about to enter must not wait behind smaller glyphs
+        // several seconds out. Protect pinned and equally imminent work.
+        let imminent = !visible && slot.due <= tick+50
+        let ceiling = visible ? limit : (imminent ? limit*98/100 : min(limit*9/10,limit*2/3+pins))
         if used+reserved+slot.cost > ceiling && (frame-trimFrame >= 4 || now-lastTrim > 0.10) {
-            evict(to:max(0,ceiling - reserved - max(slot.cost,limit/5)),speculative:!visible)
+            let slack = imminent ? slot.cost : max(slot.cost,limit/5)
+            evict(to:max(0,ceiling-reserved-slack),protectFor:visible ? nil : (imminent ? 50 : 650))
         }
         guard used+reserved+slot.cost <= ceiling else { return .memory }
         guard hasRoom else { return .waiting }
@@ -391,6 +396,12 @@ final class NCOPCScene {
     private var stateRevision = 0
     private var age = 0
     private var blank = false
+    // Stable intervals have no entries, exits, script events or partial
+    // admission. Only interpolate coordinates and advance LRU pins.
+    private var stableUntil = -Double.infinity
+    private var stableRevision = -1
+    private var stablePixels = 0.0
+    private var stableSpan = 0...0
     private(set) var stats = NCOStats()
     var revision: Int { stateRevision + pool.revision }
     var isPreparing: Bool { stats.layoutPending > 0 || (stats.drawn == 0 && stats.late > 0) }
@@ -526,27 +537,62 @@ final class NCOPCScene {
             for group in groups.values { group.retime(speed) }
             changed = true
         }
+        let forward = t >= previous && speed == max(0.25,style.speed) && !changed &&
+            lastOptions == config && audit == (style.monitor >= 2)
         let span = schedule(t:t,rate:rate,config:config,monitor:style.monitor>=2,warm:warming,pressure:pressure)
         let tick = t*100
         pool.begin(style,pip:pip,warming:warming,pressure:pressure,tick:tick)
         let frame = pool.frame
         let ox = (Double(size.width)-scale*1920)/2
         let oy = (Double(size.height)-scale*1080)/2
+        defer {
+            prefetch(t,from:span.lowerBound,rate:rate,pressure:pressure,warming:warming,
+                     config:config,pixels:pixels)
+            pool.end(warm:warming,stats:&stats)
+        }
+        if forward && stableRevision == stateRevision && tick < stableUntil &&
+           stablePixels == pixels && stableSpan == span {
+            stats.limit = style.limit; stats.effective = cap
+            for item in visible {
+                // A visible tile was pinned on the preceding frame, so it
+                // survives a warning. Re-evaluate if that ever changes.
+                guard let tile = item.tile, let image = tile.image else {
+                    stableUntil = -.infinity
+                    continue
+                }
+                let s = item.cue.s
+                let left = s.x+s.dx*((tick-Double(s.v))*speed)
+                let rect = CGRect(x:ox+(left-s.pad)*scale,y:oy+(s.y-s.top-s.pad)*scale,
+                                  width:Double(image.width)/resolution,height:Double(image.height)/resolution)
+                pool.pin(tile)
+                item.shown = frame
+                emit(item.cue.id,NCOPiPImage(image:image,rect:rect,alpha:s.alpha*opacity))
+            }
+            return
+        }
+        var until = Double.infinity
         visible.removeAll(keepingCapacity:true)
         var raw = 0, continuing = 0, pending = 0, ready = 0
         let checkRaw = audit && feed.beforeNG != nil
         for b in span {
             guard let group = groups[b] else { pending += 1; continue }
             group.advance(tick)
+            until = min(until,group.nextStart)
             let before = visible.count
             for item in group.current {
-                guard let x = item.cue.s.position(tick:tick,speed:speed,mask:item.cue.mask(tick)) else { continue }
+                if !item.cue.events.isEmpty { until = -.infinity }
+                guard let x = item.cue.s.position(tick:tick,speed:speed,mask:item.cue.mask(tick)) else {
+                    until = -.infinity
+                    continue
+                }
+                until = min(until,item.end)
                 item.left = x
                 visible.append(item)
                 if item.shown == frame-1 { continuing += 1 }
                 if item.tile?.image != nil { ready += 1 }
             }
             if checkRaw, let unfiltered = group.raw {
+                until = -.infinity
                 for cue in unfiltered where cue.s.position(tick:tick,speed:speed,mask:cue.mask(tick)) != nil { raw += 1 }
             } else { raw += visible.count-before }
         }
@@ -586,6 +632,7 @@ final class NCOPCScene {
                 }
                 continue
             }
+            if imageTile !== tile { until = -.infinity }
             pool.pin(imageTile)
             item.shown = frame
             let factor = scale/imageTile.key.pixels
@@ -599,6 +646,15 @@ final class NCOPCScene {
         let empty = stats.drawn == 0 && visible.count > 0
         if empty && !blank { stats.zeros += 1 }
         blank = empty
+        stableUntil = pending == 0 && stats.drawn == visible.count ? until : -.infinity
+        stablePixels = pixels
+        stableSpan = span
+        stableRevision = stateRevision
+    }
+
+    private func prefetch(_ t: Double, from first: Int, rate: Double, pressure: Int, warming: Bool,
+                          config: NCOPCOptions, pixels: Double) {
+        let tick = t*100
         // Prepare nearby textures, not an entire segment of far-future bitmaps.
         // Each pass is bounded and display work always gets first choice.
         if pool.hasRoom && (warming || t-lastPrefetch > 0.07 || t < lastPrefetch || pool.revision != age) {
@@ -606,19 +662,18 @@ final class NCOPCScene {
             lastPrefetch = t
             let horizon = warming ? 1.1 : max(0.6,2.5-Double(pressure)*0.18)
             let until = tick+horizon*100*max(1,rate)
-            for b in span.lowerBound...lastFar where pool.hasRoom {
+            for b in first...lastFar where pool.hasRoom {
                 guard let group = groups[b] else { continue }
                 group.upcoming(until:until) { item in
                     if item.end < tick { return true }
                     let tile = pool.tile(item,style:config,pixels:pixels)
                     if tile.due < tick || tile.due > item.start { tile.due = item.start }
-                    tile.lastUse = frame
+                    tile.lastUse = pool.frame
                     if tile.image == nil { _ = pool.request(tile,item.cue.s,visible:false) }
                     return pool.hasRoom
                 }
             }
         }
-        pool.end(warm:warming,stats:&stats)
     }
 }
 #endif

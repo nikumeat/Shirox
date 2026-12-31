@@ -57,7 +57,7 @@ func testV8Stream() async {
                               outline:6,shadow:0,placement:NCOPlacementStyle(mode:.pc),monitor:3)
     let size = CGSize(width:640,height:360)
     let clock = ProcessInfo.processInfo
-    let scene = NCOPCScene()
+    var scene = NCOPCScene()
     var rendered: [String] = []
     func draw(_ time: Double, cap: Int = 1000) {
         rendered.removeAll(keepingCapacity:true)
@@ -119,11 +119,14 @@ func testV8Stream() async {
     export.clear()
     print("v8 continuity passed",tested,"edges, 5 refreshes, pause/seek/NG/warning; resets",scene.stats.resets)
     scene.reset("話変更")
+    // Isolate the sustained-load runs from the simulated memory warning.
+    scene = NCOPCScene()
     style.monitor = 2
     for n in [100,200,300,500,1000] {
         let batch = (0..<n).map { i in
             NCOComment(id:"test-\(i)",time:4,body:"春\(i)",user:"",commands:[])
         }
+        await NCOPCPlanner.shared.purge()
         let input = NCOFeed(rows:batch,total:n)
         let begin = clock.systemUptime
         scene.update(input)
@@ -137,14 +140,16 @@ func testV8Stream() async {
             let start = clock.systemUptime
             draw(4.5+Double(i)/120)
             let ms = (clock.systemUptime-start)*1000
+            precondition(rendered.count == count)
             total += ms; maximum = max(maximum,ms)
         }
-        print("v8 stream bench",n,"drawn",count,"mean/max ms",total/120,maximum,"bytes",scene.stats.cacheBytes,"prepare",prep)
+        print("v8 stream bench",n,"drawn",count,"memoryDeferred",scene.stats.memoryExcluded,"mean/max ms",total/120,maximum,"bytes",scene.stats.cacheBytes,"prepare",prep)
         let before = Set(rendered)
         scene.update(NCOFeed(rows:batch,total:n))
         draw(5.5)
         precondition(!rendered.isEmpty && Set(rendered)==before)
         #if NCO_COMPARE_V7
+        await NCOPCPlanner.shared.purge()
         let old = V7PCScene()
         let start = clock.systemUptime
         func prior(_ t: Double) -> Int {
@@ -167,6 +172,9 @@ func testV8Stream() async {
         print("v7 stream bench",n,"drawn",oldCount,"mean/max ms",oldTotal/120,oldMax,"prepare",oldPrep,"on refresh",blank)
         old.reset()
         #endif
+        // Crossing the last exit must end the stable interpolation interval.
+        draw(12)
+        precondition(rendered.isEmpty)
         scene.reset()
     }
 }
