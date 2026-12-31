@@ -6,10 +6,12 @@ struct Tests {
         testV5Policies()
         testV6Placement()
         testV8Policy()
+        testV9Control()
         testV7Ranges()
         #if os(macOS)
         await testV7Library()
         await testV8Stream()
+        await testV9Admission()
         #endif
         let name = "テスト！"
         for title in ["テスト! 第０１話", "テスト！ #1", "テスト！ 1話（29話）上映会.xml"] {

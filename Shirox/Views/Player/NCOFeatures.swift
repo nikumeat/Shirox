@@ -47,16 +47,23 @@ struct NCOPlaybackClock {
     private var output = 0.0
     private var speed = 0.0
     private(set) var jumped = false
+    // Difference from the latest reported media time, not an estimate of
+    // the audio/video sync error. A discrete MPV sample can trail the clock.
+    var errorMS: Double? { observed.isFinite ? (output-observed)*1000 : nil }
 
     mutating func sample(media: Double, now: Double, rate: Double, playing: Bool) -> Double {
         let step = now - host
         let advancing = playing && rate > 0 && rate.isFinite
         let prediction = output + step * speed
-        jumped = media < observed - 0.02 || abs(media - prediction) > 0.30 || step > 0.4 || step < 0
+        let fresh = media != observed
+        // Comparing the prediction to an unchanged MPV timestamp used to
+        // rewind a moving comment every 0.30/rate seconds on sparse input.
+        jumped = !observed.isFinite || step < 0 || step > 0.4 ||
+            (fresh && (media < observed - 0.02 || abs(media - prediction) > 0.30))
         if jumped || !advancing || speed == 0 {
             output = media
             changed = now
-        } else if observed != media {
+        } else if fresh {
             let error = media - prediction
             output = max(output, prediction + max(-0.002, min(0.002,error * 0.12)))
             changed = now

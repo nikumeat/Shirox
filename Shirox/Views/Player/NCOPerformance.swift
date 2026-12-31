@@ -145,9 +145,103 @@ struct NCOLoadControl {
     }
 }
 
+// State only. No AVAsset, URL, error.userInfo, title or account data is stored.
+struct NCOPiPStatus: Codable {
+    enum Item: String, Codable { case absent = "未接続", waiting = "準備中", ready = "準備完了", failed = "再生失敗" }
+    enum Protection: String, Codable { case checking = "確認中", clear = "保護なし", protected = "保護あり", unavailable = "確認失敗" }
+    enum Gate: Equatable {
+        case allow, retry(String), refuse(String)
+    }
+    var engine = "—"
+    var source = "—"
+    var item: Item?
+    var external: Bool?
+    var obscured: Bool?
+    var protection: Protection?
+    var connected = false
+    var frames = 0
+    var controller = "未準備"
+    var composition = "未開始"
+    var retries = 0
+    var failure: String?
+    var lastError: String?
+    var gate: Gate {
+        if external == true { return .refuse("AVPlayerが外部再生中です。外部再生を終了してください。") }
+        if obscured == true { return .refuse("外部出力の保護要件を満たさないため映像が非表示です。") }
+        if protection == .protected { return .refuse("保護された映像のためコメントを合成できません。") }
+        guard let item, item != .absent else { return .retry("AVPlayerに再生項目が接続されていません。") }
+        if item == .failed { return .refuse("AVPlayerItemの再生準備に失敗しました。") }
+        if item != .ready { return .retry("AVPlayerItemの準備が完了していません。") }
+        if protection == .unavailable { return .retry("映像の保護状態を確認できませんでした。") }
+        guard protection == .clear else { return .retry("映像の保護状態を確認中です。") }
+        return .allow
+    }
+
+    mutating func begin(engine: String, source: String) {
+        let last = lastError
+        self = Self()
+        lastError = last
+        self.engine = engine
+        self.source = source
+        controller = "準備中"
+    }
+    mutating func fail(_ reason: String) {
+        failure = reason
+        lastError = reason
+        controller = "失敗"
+    }
+    var summary: String {
+        func flag(_ b: Bool?) -> String { b.map { $0 ? "有" : "無" } ?? "—" }
+        var text = "PiP \(engine) \(source) \(controller) 再試行\(retries)\n"
+        if let item {
+            text += "\(item.rawValue) 外部\(flag(external)) 遮蔽\(flag(obscured)) \(protection?.rawValue ?? "—")\n"
+        }
+        text += "出力\(connected ? "接続" : "未接続") 映像\(frames)枚 \(composition)"
+        if let lastError { text += "\n直近 \(lastError)" }
+        return text
+    }
+}
+
+// One owner for native, manual and prewarmed PiP. Obsolete timeouts and
+// callbacks may not publish a sample into the next session.
+struct NCOPiPSession {
+    enum Action { case start, promote, replace, reject, stop }
+    private(set) var token = UUID()
+    private(set) var deadline = UUID()
+    var native = false
+    var starting = false
+    var active = false
+    var prepared = false
+    var leaving = false
+    var busy: Bool { starting || active || leaving }
+    func action(warm: Bool, reusable: Bool) -> Action {
+        if native { return .reject }
+        if active { return warm ? .reject : .stop }
+        if starting || leaving { return .reject }
+        if prepared { return warm ? .reject : (reusable ? .promote : .replace) }
+        return .start
+    }
+    mutating func begin(warm: Bool) {
+        token = UUID()
+        prepared = warm
+        starting = !warm
+    }
+    mutating func nextDeadline() -> UUID { deadline = UUID(); return deadline }
+    mutating func end() {
+        let nativeOwner = native
+        self = Self()
+        native = nativeOwner
+    }
+}
+
 // Strict allowlist for export. No title, account data, text, post identifier,
 // URLs, file paths or arbitrary exception strings are accepted by this schema.
 struct NCOStats: Codable {
+    var entered = 0, continuing = 0, blockedLate = 0
+    var prevented = 0, middleStarts = 0, redisplays = 0
+    var lastDelayMS: Double?, clockErrorMS: Double?
+    var reconstruction = "初回"
+    var picture: NCOPiPStatus?
     var source = 0, window = 0
     var beforeNG: Int?, eligible: Int?, placed: Int?, generated: Int?
     var drawn = 0, pending = 0, capExcluded = 0, memoryExcluded = 0, adaptiveExcluded = 0
@@ -197,6 +291,11 @@ struct NCOStats: Codable {
                 "JS \(f(layoutMS))   画像 \(f(paintMS))   DB \(f(sqliteMS)) ms",
                 "切替 \(switches)回 \(f(switchMS))ms   全消失 \(zeros)",
                 "リセット \(resets)回 \(resetReason)",
+                "新規 \(entered) 継続 \(continuing) 遅着除外 \(blockedLate)",
+                "途中防止 \(prevented) 途中出現 \(middleStarts) 再表示 \(redisplays)",
+                "初動 \(f(lastDelayMS))ms 時刻差 \(f(clockErrorMS))ms",
+                "再構築 \(reconstruction)",
+                picture?.summary ?? "",
                 "負荷 \(loadName)   熱 \(thermal)   PiP準備 \(f(warmCostMS))ms"
             ]
         }
@@ -247,7 +346,10 @@ final class NCODiagnostics {
     private var next = 0
     var warmCost: Double?
     var warmFrames = 0
+    var picture = NCOPiPStatus()
     func append(_ stats: NCOStats) {
+        var stats = stats
+        stats.picture = picture
         if samples.count < 300 { samples.append(stats) }
         else { samples[next] = stats; next = (next+1)%300 }
     }
@@ -255,7 +357,12 @@ final class NCODiagnostics {
         guard !samples.isEmpty else { return nil }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted,.sortedKeys]
-        return try? encoder.encode(Array(samples[next...] + samples[..<next]))
+        var rows = Array(samples[next...] + samples[..<next])
+        // Also capture an error that arrived between the last HUD sample and export.
+        if let error = picture.lastError, rows.last?.picture?.lastError != error {
+            rows[rows.count-1].picture = picture
+        }
+        return try? encoder.encode(rows)
     }
-    func clear() { samples.removeAll(); next = 0; warmFrames = 0; warmCost = nil }
+    func clear() { samples.removeAll(); next = 0; warmFrames = 0; warmCost = nil; picture.lastError = nil; picture.failure = nil }
 }

@@ -252,6 +252,7 @@ private final class NCOSurface: UIView {
     private var resetCount = 0
     private var lastReason = "なし"
     private var forceRefresh = true
+    private var returningFromPiP = false
     private var style: NCOAppearance?
     private var active: [Active] = []
     private var positions = NCOPlacement()
@@ -269,6 +270,7 @@ private final class NCOSurface: UIView {
     private var pixelCost = 0
     private var lastFrame: CFTimeInterval = 0
     private var cursor = 0
+    private var customRestoreThrough = -Double.infinity
     private var last = -Double.infinity
     private var lastSize = CGSize.zero
     private var aspect = 16.0 / 9
@@ -309,6 +311,7 @@ private final class NCOSurface: UIView {
         let newFeed = snapshot.revision != feed.revision
         guard newEpisode || newEngine || newFeed || self.style != style else { return }
         if newEngine || newEpisode { clock = NCOPlaybackClock() }
+        if newEngine && !newEpisode { pc.reconstruct("エンジン変更") }
         let modeChanged = self.style?.placement.mode != style.placement.mode
         if newEpisode || modeChanged {
             if self.style != nil {
@@ -347,7 +350,7 @@ private final class NCOSurface: UIView {
                     pixelCost -= removed.pixels
                     recycle(removed.layer)
                 }
-                cursor = rows.firstIndex(atOrAfter:last - 5 / max(0.25,style.speed))
+                cursor = rows.firstIndex(atOrAfter:last.nextUp)
             }
         }
         forceRefresh = true
@@ -451,6 +454,8 @@ private final class NCOSurface: UIView {
         stats.thermal = ProcessInfo.processInfo.thermalState.rawValue
         stats.load = load.level; stats.policy = style.policy
         stats.resets = resetCount; stats.resetReason = lastReason
+        stats.picture = NCODiagnostics.shared.picture
+        stats.clockErrorMS = clock.errorMS
         stats.warmCostMS = NCODiagnostics.shared.warmCost
         stats.warmFrames = NCODiagnostics.shared.warmFrames
         NCODiagnostics.shared.append(stats)
@@ -464,7 +469,7 @@ private final class NCOSurface: UIView {
     @objc private func tick() {
         guard let engine, let style, bounds.width > 0, bounds.height > 0 else { return }
         guard let link, let screen = window?.screen else { return }
-        if MPVPictureInPicture.shared.isActive { return }
+        if MPVPictureInPicture.shared.isActive { returningFromPiP = true; return }
         let playing = engine.timeControl == .playing
         let target = playing ? NCODisplayPolicy.fps(style.fps,maximum:screen.maximumFramesPerSecond) : 10
         if requested != target {
@@ -477,6 +482,13 @@ private final class NCOSurface: UIView {
         guard media.isFinite, abs(media)<1000000 else { return }
         let now = link.targetTimestamp
         let t = clock.sample(media:media,now:now,rate:Double(engine.rate),playing:playing) - style.delay
+        if returningFromPiP {
+            returningFromPiP = false
+            pc.reconstruct("PiP復帰")
+            forceRefresh = true
+        } else if clock.jumped && last.isFinite {
+            pc.reconstruct("シーク・復帰")
+        }
         let scale = NCODisplayPolicy.scale(style.quality,display:traitCollection.displayScale,native:screen.nativeScale)
         if scale != pixelScale {
             pixelScale = scale
@@ -529,7 +541,9 @@ private final class NCOSurface: UIView {
             displayPC(t,style,cap,rate)
             return
         }
-        if clock.jumped || lastSize != frame.size || t < last || t - last > 0.6 {
+        let reconstructing = clock.jumped || lastSize != frame.size || t < last || t - last > 0.6
+        if reconstructing {
+            customRestoreThrough = t
             lastSize = frame.size
             cursor = rows.firstIndex(atOrAfter: t - duration)
             clearCustom()
@@ -552,6 +566,7 @@ private final class NCOSurface: UIView {
             cursor += 1
             guard !activeIDs.contains(row.id) else { continue }
             let position = row.placement
+            if row.time > customRestoreThrough && t-row.time > 0.05 { continue }
             let life = position == .scroll ? duration : duration * 0.6
             guard row.time + life > t else { continue }
             budget -= 1

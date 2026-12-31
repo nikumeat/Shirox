@@ -1500,13 +1500,16 @@ struct PlayerView: View {
     private func startPlayerPiP() {
         guard let engine else { return }
         let pip = MPVPictureInPicture.shared
-        if pip.busy { pip.stop(); return }
+        if pip.isActive { pip.stop(); return }
+        guard !pip.busy else { return }
         guard UserDefaults.standard.object(forKey:"nco.pip.enabled") as? Bool ?? true else {
             startNormalPiP()
             return
         }
         guard let context = currentContext, !castManager.isConnected, !mpvOnExternalDisplay else {
-            pipProblem = "話数が不明な動画、キャスト中、外部画面出力中は合成できません。"
+            pipProblem = castManager.isConnected ? "キャスト中の映像は合成できません。" :
+                (mpvOnExternalDisplay ? "MPVが外部画面に出力中です。" : "現在の動画の話数を特定できません。")
+            NCODiagnostics.shared.picture.fail(pipProblem)
             offerNormalPiP = true
             return
         }
@@ -4908,7 +4911,12 @@ struct VideoLayerView: UIViewRepresentable {
 
         func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                         failedToStartPictureInPictureWithError error: Error) {
-            DispatchQueue.main.async { self.finishNative() }
+            let code = (error as NSError).code
+            DispatchQueue.main.async {
+                guard self.pipController === pictureInPictureController else { return }
+                NCODiagnostics.shared.picture.fail("通常PiPの開始失敗（iOS \(code)）")
+                self.finishNative()
+            }
         }
         private var foregroundObserver: NSObjectProtocol?
 
@@ -4937,7 +4945,11 @@ struct VideoLayerView: UIViewRepresentable {
         // The player's screen goes while Picture in Picture plays, so the app can be used, and
         // comes back with it.
         func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-            DispatchQueue.main.async { PlayerPresenter.shared.hidePlayerForPictureInPicture() }
+            DispatchQueue.main.async {
+                guard self.pipController === pictureInPictureController else { return }
+                NCODiagnostics.shared.picture.controller = "通常再生中"
+                PlayerPresenter.shared.hidePlayerForPictureInPicture()
+            }
         }
 
         func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
@@ -4948,7 +4960,11 @@ struct VideoLayerView: UIViewRepresentable {
         }
 
         func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-            DispatchQueue.main.async { self.finishNative(); PlayerPresenter.shared.pictureInPictureDidStop() }
+            DispatchQueue.main.async {
+                guard self.pipController === pictureInPictureController else { return }
+                self.finishNative()
+                PlayerPresenter.shared.pictureInPictureDidStop()
+            }
         }
     }
 
@@ -4982,7 +4998,7 @@ struct VideoLayerView: UIViewRepresentable {
                 context.coordinator.pipController?.stopPictureInPicture()
             } else {
                 guard let controller = owner.pipController else { return }
-                MPVPictureInPicture.shared.setNative(true)
+                guard MPVPictureInPicture.shared.setNative(true) else { return }
                 owner.manualNative = useComposite
                 controller.canStartPictureInPictureAutomaticallyFromInline = false
                 if controller.isPictureInPicturePossible {

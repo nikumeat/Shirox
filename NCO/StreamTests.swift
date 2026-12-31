@@ -179,3 +179,135 @@ func testV8Stream() async {
     }
 }
 #endif
+
+func testV9Control() {
+    var status = NCOPiPStatus()
+    status.begin(engine:"AVPlayer",source:"自動")
+    status.item = .absent
+    guard case .retry = status.gate else { fatalError("missing item") }
+    status.item = .waiting
+    guard case .retry = status.gate else { fatalError("unknown status") }
+    status.item = .ready
+    for protection in [NCOPiPStatus.Protection.checking,.unavailable] {
+        status.protection = protection
+        guard case .retry = status.gate else { fatalError("unverified asset") }
+    }
+    status.protection = .clear
+    precondition(status.gate == .allow)
+    var failures = Set<String>()
+    for i in 0..<4 {
+        status.external = i == 0
+        status.obscured = i == 1
+        status.protection = i == 2 ? .protected : .clear
+        status.item = i == 3 ? .failed : .ready
+        guard case .refuse(let message) = status.gate else { fatalError("unsafe gate") }
+        failures.insert(message)
+    }
+    precondition(failures.count == 4)
+    var session = NCOPiPSession()
+    for _ in 0..<100 {
+        precondition(session.action(warm:true,reusable:false) == .start)
+        session.begin(warm:true)
+        let prior = session.token
+        precondition(session.action(warm:true,reusable:true) == .reject)
+        precondition(session.action(warm:false,reusable:false) == .replace)
+        precondition(session.action(warm:false,reusable:true) == .promote)
+        session.leaving = true
+        precondition(session.action(warm:false,reusable:true) == .reject)
+        let timeout = session.nextDeadline()
+        session.end()
+        precondition(session.token != prior && session.deadline != timeout)
+        precondition(session.action(warm:false,reusable:false) == .start)
+        session.begin(warm:false)
+        precondition(session.action(warm:true,reusable:false) == .reject)
+        session.active = true
+        precondition(session.action(warm:false,reusable:false) == .stop)
+        session.end()
+        session.native = true
+        precondition(session.action(warm:false,reusable:false) == .reject)
+        session.native = false
+    }
+    for rate in [1.0,1.5,1.75,2.0] {
+        var clock = NCOPlaybackClock(), prior = 0.0
+        for i in 0...1200 {
+            let now = Double(i)/120
+            let media = floor(now*rate*24+1e-8)/24
+            let time = clock.sample(media:media,now:now,rate:rate,playing:true)
+            precondition(time >= prior && abs(time-now*rate) < 0.05)
+            prior = time
+        }
+        for k in 1...40 {
+            let time = clock.sample(media:rate*10,now:10+Double(k)/120,rate:rate,playing:true)
+            precondition(time >= prior && !clock.jumped)
+            prior = time
+        }
+        precondition(clock.sample(media:1,now:11,rate:rate,playing:true)==1 && clock.jumped)
+    }
+    print("v9 AV safety gates, 100 session cycles, retry and 4 clock rates passed")
+}
+
+#if os(macOS)
+@MainActor
+func testV9Admission() async {
+    for command in ["naka","ue","shita"] {
+        let batch = (0..<81).map { i in
+            NCOComment(id:"entry-\(i)",time:i < 50 ? 4 : (i < 76 ? 6 : 12),
+                       body:"テスト",user:"",commands:[command])
+        }
+        for pip in [false,true] {
+            let scene = NCOPCScene(pip:pip)
+            let style = NCOAppearance(scale:1,speed:1,limit:50,delay:0,filled:true,overlap:true,full:true,
+                                     spacing:0,adaptive:true,quality:3,fps:120,showFPS:true,font:0,weight:2,
+                                     outline:6,shadow:0,placement:NCOPlacementStyle(mode:.pc),monitor:3)
+            var ids = Set<String>()
+            var size = CGSize(width:640,height:360)
+            func draw(_ t: Double) {
+                ids.removeAll(keepingCapacity:true)
+                scene.render(at:t,size:size,style:style,resolution:2,cap:50,opacity:1,rate:1.75,pressure:0) { id,_ in
+                    precondition(ids.insert(id).inserted)
+                }
+                precondition(ids.count <= 50)
+            }
+            func settle(_ t: Double) async {
+                for _ in 0..<800 {
+                    draw(t)
+                    if scene.isIdle && scene.stats.late == 0 { return }
+                    try? await Task.sleep(nanoseconds:5_000_000)
+                }
+                fatalError("scene did not settle")
+            }
+            scene.update(NCOFeed(rows:batch,total:batch.count))
+            await settle(6.1)
+            let original = ids
+            precondition(original.count == 50 && scene.stats.eligible == 76 && scene.stats.capExcluded == 26)
+            for k in 1...670 {
+                let time = 6.1+Double(k)/120
+                if k==60 {
+                    // Change the input in this same bucket, not just its revision.
+                    var changed = batch
+                    changed.append(NCOComment(id:"later",time:14,body:"追記",user:"",commands:[]))
+                    scene.update(NCOFeed(rows:changed,total:changed.count))
+                    await settle(time)
+                }
+                draw(time)
+                if time < 8.9 { precondition(ids.isSubset(of:original)) }
+                precondition(scene.stats.middleStarts == 0)
+            }
+            await settle(12.2)
+            precondition(ids.count == 5)
+            precondition(scene.stats.prevented >= 26)
+            await settle(8.5)
+            precondition(ids.count == 26)
+            let restored = ids
+            size = CGSize(width:360,height:640)
+            await settle(8.5)
+            precondition(restored == ids)
+            scene.reconstruct("PiP復帰")
+            await settle(8.5)
+            precondition(restored == ids)
+            scene.reset()
+        }
+    }
+    print("v9 50/76 admission, scrolling, fixed, refresh, seek, resize, PiP scenes passed")
+}
+#endif

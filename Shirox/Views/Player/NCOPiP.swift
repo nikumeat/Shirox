@@ -100,6 +100,7 @@ final class NCOPiPVideo {
     private var retryAfter = -Double.infinity
     private var warning: NSObjectProtocol?
     private var cursor = 0
+    private var customRestoreThrough = -Double.infinity
     private var last = -Double.infinity
     private var lastSize = CGSize.zero
     private var lastCue: String?
@@ -161,6 +162,145 @@ final class NCOPiPVideo {
         textures.setBudget(16 * 1024 * 1024)
     }
 
+    private var connecting: Task<Void,Never>?
+    private var waitingReason: String?
+    private var sampled = 0
+    private var outputRetries = 0
+    private var restoreNext = true
+
+    var timeoutReason: String {
+        if let waitingReason { return waitingReason }
+        if reader == nil { return "保存コメントの読み込みが完了しませんでした。" }
+        if !center.isFinite { return "現在の再生位置のコメントを準備できませんでした。" }
+        if sampled == 0 {
+            return engine is AVPlayerEngine ? "映像出力は接続済みですがAVPlayerから映像フレームを取得できません。" :
+                "MPVからPiP用の映像フレームを取得できません。"
+        }
+        if pc.isPreparing { return "コメントの配置または画像の準備が完了しませんでした。" }
+        return "合成映像をPiPに引き渡せませんでした。"
+    }
+
+    func matches(_ other: NCOPiPVideo) -> Bool {
+        guard episode.key == other.episode.key, style == other.style, opacity == other.opacity,
+              subtitleDelay == other.subtitleDelay, cues.first?.id == other.cues.first?.id else { return false }
+        if let av = engine as? AVPlayerEngine { return validOutput(av) }
+        return engine is MPVEngine
+    }
+
+    private func observe(_ av: AVPlayerEngine, protection: NCOPiPStatus.Protection?) -> NCOPiPStatus.Gate {
+        let player = av.player
+        let state: NCOPiPStatus.Item
+        if let current = player.currentItem {
+            switch current.status {
+            case .readyToPlay: state = .ready
+            case .failed: state = .failed
+            default: state = .waiting
+            }
+        } else { state = .absent }
+        let diag = NCODiagnostics.shared
+        diag.picture.item = state
+        diag.picture.external = player.isExternalPlaybackActive
+        diag.picture.obscured = player.isOutputObscuredDueToInsufficientExternalProtection
+        diag.picture.protection = protection
+        return diag.picture.gate
+    }
+
+    private func detach() {
+        if let item, let output, item.outputs.contains(where:{ $0 === output }) { item.remove(output) }
+        output = nil
+        item = nil
+        NCODiagnostics.shared.picture.connected = false
+    }
+
+    // Never attach to an unverified asset. Recheck identity after every await.
+    private func connect(_ av: AVPlayerEngine) {
+        guard connecting == nil else { return }
+        waitingReason = "AVPlayerの映像出力を準備中です。"
+        connecting = Task { [weak self,weak av] in
+            guard let self, let av else { return }
+            defer { self.connecting = nil }
+            for attempt in 0...23 {
+                guard !Task.isCancelled, self.failed != nil else { return }
+                if attempt > 0 {
+                    NCODiagnostics.shared.picture.retries += 1
+                    do { try await Task.sleep(nanoseconds:250_000_000) } catch { return }
+                }
+                let current = av.player.currentItem
+                var gate = self.observe(av,protection:.checking)
+                if let current, current.status == .readyToPlay, case .retry = gate {
+                    let result: NCOPiPStatus.Protection
+                    do {
+                        let protected = try await current.asset.load(.hasProtectedContent)
+                        result = protected ? .protected : .clear
+                    } catch { result = .unavailable }
+                    guard !Task.isCancelled else { return }
+                    guard av.player.currentItem === current else { continue }
+                    gate = self.observe(av,protection:result)
+                }
+                switch gate {
+                case .refuse(let reason):
+                    self.failed?(reason)
+                    return
+                case .retry(let reason):
+                    self.waitingReason = reason
+                    NCODiagnostics.shared.picture.composition = reason
+                    continue
+                case .allow: break
+                }
+                guard let current, current === av.player.currentItem else { continue }
+                let video = AVPlayerItemVideoOutput(pixelBufferAttributes:[
+                    kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA
+                ])
+                current.add(video)
+                guard current.outputs.contains(where:{ $0 === video }) else {
+                    self.waitingReason = "AVPlayerItemに映像出力を接続できません。"
+                    continue
+                }
+                self.item = current
+                self.output = video
+                if self.restorePolicy == nil {
+                    let policy = av.player.audiovisualBackgroundPlaybackPolicy
+                    self.restorePolicy = { [weak av] in av?.player.audiovisualBackgroundPlaybackPolicy = policy }
+                    av.player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+                }
+                self.waitingReason = nil
+                self.lastFrameTime = CACurrentMediaTime()
+                NCODiagnostics.shared.picture.connected = true
+                NCODiagnostics.shared.picture.composition = "映像待ち"
+                return
+            }
+            self.failed?(self.timeoutReason)
+        }
+    }
+
+    private func validOutput(_ av: AVPlayerEngine) -> Bool {
+        guard let item, item === av.player.currentItem, let output,
+              item.outputs.contains(where:{ $0 === output }) else { return false }
+        return observe(av,protection:item.asset.hasProtectedContent ? .protected : .clear) == .allow
+    }
+
+    // Revalidate during capture and immediately before a queued frame leaves.
+    func canDeliver() -> Bool {
+        guard failed != nil, let engine else { return false }
+        guard let av = engine as? AVPlayerEngine else { return engine is MPVEngine }
+        if connecting != nil { return false }
+        if validOutput(av) { return true }
+        if let item, let replacement = av.player.currentItem, item !== replacement {
+            _ = observe(av,protection:.checking)
+            failed?("再生項目が切り替わったため、前のPiPを終了しました。")
+            return false
+        }
+        if let item, item === av.player.currentItem, case .refuse(let reason) = NCODiagnostics.shared.picture.gate {
+            failed?(reason)
+            return false
+        }
+        generation += 1
+        frame = nil
+        detach()
+        connect(av)
+        return false
+    }
+
     func start(warming: Bool, deliver: @escaping (CVPixelBuffer) -> Void, failed: @escaping (String) -> Void) {
         warning = NotificationCenter.default.addObserver(forName:UIApplication.didReceiveMemoryWarningNotification,
             object:nil,queue:.main) { [weak self] _ in
@@ -171,23 +311,9 @@ final class NCOPiPVideo {
         }
         self.deliver = deliver
         self.failed = failed
-        if let av = engine as? AVPlayerEngine {
-            guard let current = av.player.currentItem, !av.player.isExternalPlaybackActive,
-                  !av.player.isOutputObscuredDueToInsufficientExternalProtection,
-                  !current.asset.hasProtectedContent else {
-                failed("保護された映像・外部再生・映像の準備中は合成できません。")
-                return
-            }
-            let video = AVPlayerItemVideoOutput(pixelBufferAttributes:[
-                kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA
-            ])
-            item = current
-            output = video
-            let oldPolicy = av.player.audiovisualBackgroundPlaybackPolicy
-            restorePolicy = { [weak av] in av?.player.audiovisualBackgroundPlaybackPolicy = oldPolicy }
-            av.player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
-            current.add(video)
-        }
+        if let av = engine as? AVPlayerEngine { connect(av) }
+        else if engine is MPVEngine { NCODiagnostics.shared.picture.connected = true }
+        else { failed("再生エンジンが映像合成に対応していません。"); return }
         let episode = episode
         reading = Task { [weak self] in
             let result = await NCOPiPReader.open(episode)
@@ -204,6 +330,12 @@ final class NCOPiPVideo {
     }
 
     func setWarm(_ warm: Bool) {
+        if warming != warm {
+            generation += 1
+            restoreNext = true
+            clock = NCOPlaybackClock()
+            pc.reconstruct("PiP移行")
+        }
         warming = warm
         meter = NCOFrameMeter()
         lastTick = 0
@@ -226,7 +358,9 @@ final class NCOPiPVideo {
         timer = nil
         reading?.cancel()
         reading = nil
-        if let output { item?.remove(output) }
+        connecting?.cancel()
+        connecting = nil
+        detach()
         restorePolicy?()
         restorePolicy = nil
         item = nil
@@ -249,6 +383,8 @@ final class NCOPiPVideo {
     }
 
     func seek() {
+        pc.reconstruct("PiPシーク")
+        restoreNext = true
         generation += 1
         _ = input.take()
         frame = nil
@@ -270,7 +406,7 @@ final class NCOPiPVideo {
             entries.removeAll { !ids.contains($0.id) }
             entryIDs = Set(entries.map(\.id))
             pixelCost = entries.reduce(0) { $0 + $1.image.width * $1.image.height }
-            cursor = rows.firstIndex(atOrAfter:t - 5/max(0.25,style.speed))
+            cursor = rows.firstIndex(atOrAfter:last.nextUp)
         }
         lastRendered = -.infinity
     }
@@ -338,7 +474,7 @@ final class NCOPiPVideo {
     }
 
     private func tick(previewReady: Bool = false) {
-        guard !processing, let engine, reader != nil else { return }
+        guard !processing, let engine, reader != nil, canDeliver() else { return }
         let media = engine.currentTime
         guard media.isFinite, abs(media)<1000000 else { return }
         let now = CACurrentMediaTime()
@@ -349,6 +485,7 @@ final class NCOPiPVideo {
             return
         }
         let t = clock.sample(media:media,now:now,rate:Double(engine.rate),playing:playing)
+        if !warming && clock.jumped && lastMedia.isFinite { pc.reconstruct("PiPシーク") }
         if lastMedia.isFinite && (media < lastMedia - 0.1 || media - lastMedia > (warming ? 4 : 0.7)) {
             generation += 1
             last = -.infinity
@@ -358,6 +495,7 @@ final class NCOPiPVideo {
         refreshWindow(at:t - style.delay)
         guard center.isFinite else { return }
         if let latest = input.take() {
+            sampled += 1
             frame = latest
             newFrame = true
             lastFrameTime = now
@@ -367,12 +505,23 @@ final class NCOPiPVideo {
             let time = item.currentTime()
             if (output.hasNewPixelBuffer(forItemTime:time) || frame == nil),
                let current = output.copyPixelBuffer(forItemTime:time,itemTimeForDisplay:nil) {
+                sampled += 1
                 frame = current
                 newFrame = true
                 lastFrameTime = now
             }
         }
-        if !warming && playing && lastFrameTime.isFinite && now - lastFrameTime > 4 {
+        NCODiagnostics.shared.picture.frames = sampled
+        if playing && now-lastFrameTime > 1.6, let av = engine as? AVPlayerEngine, outputRetries < 2 {
+            outputRetries += 1
+            NCODiagnostics.shared.picture.retries += 1
+            generation += 1
+            frame = nil
+            detach()
+            connect(av)
+            return
+        }
+        if playing && lastFrameTime.isFinite && now - lastFrameTime > 4 {
             failed?("映像フレームの出力が途切れたため合成を停止しました。")
             return
         }
@@ -392,7 +541,12 @@ final class NCOPiPVideo {
         let overlays = overlays(at:t,size:size)
         // Never arm the automatic controller with a placeholder frame
         // while the PC layout for this point in the episode is pending.
-        if warming && style.placement.mode == .pc && pc.isPreparing { return }
+        if (warming || restoreNext) && style.placement.mode == .pc && pc.isPreparing {
+            NCODiagnostics.shared.picture.composition = "配置・画像待ち"
+            return
+        }
+        restoreNext = false
+        NCODiagnostics.shared.picture.composition = "合成中"
         if !newFrame && overlays.isEmpty && !hadOverlays && lastRendered.isFinite { return }
         hadOverlays = !overlays.isEmpty
         newFrame = false
@@ -405,7 +559,7 @@ final class NCOPiPVideo {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.processing = false
-                guard self.generation == token else { return }
+                guard self.generation == token, self.canDeliver() else { return }
                 guard let result else {
                     self.failures += 1
                     if self.failures >= 8 { self.failed?("この映像の画素形式またはメモリ容量では合成できません。") }
@@ -421,6 +575,7 @@ final class NCOPiPVideo {
                     self.meter.recordRender(elapsed)
                     var stats = self.pc.stats
                     if self.meter.update(completed,target:self.style.fps,stats:&stats) {
+                        stats.clockErrorMS = self.clock.errorMS
                         stats.media = t
                         stats.rate = Double(self.engine?.rate ?? 0)
                         stats.target = self.style.fps
@@ -431,6 +586,7 @@ final class NCOPiPVideo {
                         NCODiagnostics.shared.append(stats)
                     }
                 }
+                NCODiagnostics.shared.picture.composition = "合成済"
                 self.deliver?(result)
             }
         }
@@ -482,7 +638,9 @@ final class NCOPiPVideo {
             max(8, Double(size.height) / 16 * style.scale)
         let pitch = max(6,ceil(fontSize * 1.65) + style.spacing)
         let area = style.placement.area(size.height,full:style.full)
-        if size != lastSize || t < last || t - last > 0.6 {
+        let reconstructing = size != lastSize || t < last || t - last > 0.6
+        if reconstructing {
+            customRestoreThrough = t
             lastSize = size
             positions.reset(height:area,pitch:pitch)
             entries.removeAll(keepingCapacity:true)
@@ -508,6 +666,7 @@ final class NCOPiPVideo {
             cursor += 1
             let row = rows[index]
             guard !entryIDs.contains(row.id) else { continue }
+            if row.time > customRestoreThrough && !warming && t-row.time > 0.09 { continue }
             let pos = row.placement
             let duration = pos == .scroll ? life : life * 0.6
             guard row.time + duration > t,
@@ -522,7 +681,7 @@ final class NCOPiPVideo {
             entries.append(Entry(id:row.id,path:path,y:y,image:image))
             pixelCost += image.width * image.height
         }
-        if entries.count == style.limit { cursor = end }
+        if entries.count >= cap { cursor = end }
         let result = entries.map { entry in
             let rect = CGRect(x:entry.path.x(at:t,screen:size.width).rounded(),y:entry.y.rounded(),
                               width:Double(entry.image.width),height:Double(entry.image.height))
@@ -573,6 +732,7 @@ struct NCOAutoPiP: View {
                       active:available && enabled && auto,inherit:inherit,size:size,alpha:alpha,opacity:opacity,
                       limit:limit,placement:placement,fps:fps,style:style,filters:filters)
         Color.clear.task(id:key) { @MainActor in
+            guard !Task.isCancelled else { return }
             let pip = MPVPictureInPicture.shared
             pip.disarm()
             guard key.active else { return }

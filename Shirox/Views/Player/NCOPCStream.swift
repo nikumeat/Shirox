@@ -114,6 +114,12 @@ private final class NCOItem {
     var tile: NCOTile?
     var previous: NCOTile?
     var start = 0.0, end = 0.0, left = 0.0
+    // Admission lives on the bounded segment, never in an episode-wide set.
+    enum Admission { case undecided, selected, limit, load, missed }
+    var admission = Admission.undecided
+    var epoch = -1
+    var prevented = false
+    var canRestore = false
     var shown = -2
     init(_ cue: NCOCue, speed: Double) {
         self.cue = cue
@@ -144,7 +150,7 @@ private final class NCOGroup {
         raw = data.raw
         var live: [String:NCOItem] = [:]
         if let old {
-            for item in old.current where item.shown == frame { live[item.cue.id] = item }
+            for item in old.current { live[item.cue.id] = item }
         }
         let sameStyle = old?.input.options == input.options
         ordered = data.cues.map { cue in
@@ -155,6 +161,10 @@ private final class NCOGroup {
                 let new = NCOItem(cue,speed:speed)
                 new.previous = existing.tile?.image == nil ? existing.previous : existing.tile
                 new.shown = existing.shown
+                new.admission = existing.admission
+                new.epoch = existing.epoch
+                new.prevented = existing.prevented
+                new.canRestore = existing.canRestore
                 return new
             }
             return NCOItem(cue,speed:speed)
@@ -399,6 +409,11 @@ final class NCOPCScene {
     // Stable intervals have no entries, exits, script events or partial
     // admission. Only interpolate coordinates and advance LRU pins.
     private var stableUntil = -Double.infinity
+    private var epoch = 0
+    private var anchor: Double?
+    private var lastSize = CGSize.zero
+    private var lastStyle: NCOAppearance?
+    private var lastWarm = false
     private var stableRevision = -1
     private var stablePixels = 0.0
     private var stableSpan = 0...0
@@ -408,8 +423,18 @@ final class NCOPCScene {
     var isIdle: Bool { !pool.busy && pending.isEmpty }
     init(pip: Bool = false) { self.pip = pip; stats.isPiP = pip }
 
+    // Rebuilding visibility is independent of layout/texture lifetime.
+    func reconstruct(_ reason: String) {
+        epoch += 1
+        anchor = nil
+        stableUntil = -.infinity
+        stateRevision += 1
+        stats.reconstruction = reason
+    }
+
     func update(_ next: NCOFeed) {
         guard feed.revision != next.revision else { return }
+        if feed.total == 0 && next.total > 0 { reconstruct("初回データ") }
         feed = next
         stats.source = next.total
         stats.window = next.beforeNG?.count ?? next.rows.count
@@ -429,6 +454,7 @@ final class NCOPCScene {
         pool.clear()
         visible.removeAll()
         previous = -.infinity
+        reconstruct(reason)
         stats.resets += 1; stats.resetReason = reason
         changed = true
         stateRevision += 1
@@ -537,12 +563,26 @@ final class NCOPCScene {
             for group in groups.values { group.retime(speed) }
             changed = true
         }
-        let forward = t >= previous && speed == max(0.25,style.speed) && !changed &&
+        if previous.isFinite {
+            if t < previous-0.08 || t-previous > (warming ? 4 : 0.8) { reconstruct("シーク") }
+            else if warming != lastWarm { reconstruct("PiP移行") }
+            else if size != lastSize || stablePixels != pixels { reconstruct("画面サイズ") }
+            else if let old = lastStyle, old.limit != style.limit || old.speed != style.speed ||
+                      old.delay != style.delay || lastOptions != config { reconstruct("表示設定") }
+        }
+        lastWarm = warming
+        lastSize = size
+        lastStyle = style
+        let forward = t >= previous && !changed &&
             lastOptions == config && audit == (style.monitor >= 2)
+        let priorTick = previous*100
         let span = schedule(t:t,rate:rate,config:config,monitor:style.monitor>=2,warm:warming,pressure:pressure)
         let tick = t*100
         pool.begin(style,pip:pip,warming:warming,pressure:pressure,tick:tick)
         let frame = pool.frame
+        if anchor == nil || warming { anchor = tick }
+        stats.entered = 0
+        stats.continuing = 0
         let ox = (Double(size.width)-scale*1920)/2
         let oy = (Double(size.height)-scale*1080)/2
         defer {
@@ -551,7 +591,8 @@ final class NCOPCScene {
             pool.end(warm:warming,stats:&stats)
         }
         if forward && stableRevision == stateRevision && tick < stableUntil &&
-           stablePixels == pixels && stableSpan == span {
+           stablePixels == pixels && stableSpan == span && stats.effective == cap && !warming {
+            stats.continuing = visible.count
             stats.limit = style.limit; stats.effective = cap
             for item in visible {
                 // A visible tile was pinned on the preceding frame, so it
@@ -588,7 +629,13 @@ final class NCOPCScene {
                 until = min(until,item.end)
                 item.left = x
                 visible.append(item)
-                if item.shown == frame-1 { continuing += 1 }
+                if item.epoch != epoch {
+                    item.epoch = epoch
+                    item.admission = .undecided
+                    item.prevented = false
+                    item.canRestore = false
+                }
+                if item.admission == .selected { continuing += 1 }
                 if item.tile?.image != nil { ready += 1 }
             }
             if checkRaw, let unfiltered = group.raw {
@@ -603,18 +650,47 @@ final class NCOPCScene {
         stats.placed = visible.count
         stats.memoryExcluded = 0; stats.adaptiveExcluded = 0; stats.capExcluded = 0
         stats.drawn = 0; stats.late = 0; stats.rejected = 0
+        stats.blockedLate = 0
         stats.limit = style.limit; stats.effective = cap
         var slots = max(0,cap-continuing)
         var normal = max(0,style.limit-continuing)
         for item in visible {
             let existing = item.shown == frame-1
-            if !existing {
-                if normal <= 0 { stats.capExcluded += 1; continue }
-                normal -= 1
-                if slots <= 0 { stats.adaptiveExcluded += 1; continue }
-                slots -= 1
-            }
             let s = item.cue.s
+            if item.admission == .undecided {
+                // No queue: an entry sees capacity once, even if its image
+                // was not ready yet. An intentional restore is a new epoch.
+                item.canRestore = warming || (anchor.map { item.start <= $0 } ?? false)
+                if normal == 0 { item.admission = .limit }
+                else if slots == 0 { item.admission = .load }
+                else { item.admission = .selected; slots -= 1 }
+                normal = max(0,normal-1)
+            }
+            if item.admission != .selected {
+                switch item.admission {
+                case .limit: stats.capExcluded += 1
+                case .load: stats.adaptiveExcluded += 1
+                default: stats.blockedLate += 1
+                }
+                if !item.prevented && slots > 0 {
+                    stats.prevented += 1
+                    item.prevented = true
+                }
+                continue
+            }
+            // Small grace for a raster job, bounded in both time and
+            // distance. A delayed plan can never enter at the centre.
+            let delay = max(0,tick-item.start)
+            let atEdge = delay <= 4 && (s.dx == 0 || 1920-item.left <= 48)
+            if !existing && !item.canRestore && !warming && !atEdge {
+                item.admission = .missed
+                item.prevented = true
+                stats.prevented += 1
+                stats.blockedLate += 1
+                slots += 1
+                normal += 1
+                continue
+            }
             let tile = pool.tile(item,style:config,pixels:pixels)
             let state: NCOImagePool.Outcome
             if tile.image != nil {
@@ -632,6 +708,16 @@ final class NCOPCScene {
                 }
                 continue
             }
+            if existing { stats.continuing += 1 }
+            else {
+                stats.entered += 1
+                if item.shown >= 0 { stats.redisplays += 1 }
+                if !item.canRestore && !warming {
+                    stats.lastDelayMS = delay*10
+                    if s.dx < 0 && item.start < priorTick-0.00001 { stats.middleStarts += 1 }
+                }
+            }
+            item.canRestore = false
             if imageTile !== tile { until = -.infinity }
             pool.pin(imageTile)
             item.shown = frame
@@ -643,10 +729,14 @@ final class NCOPCScene {
         }
         stats.generated = max(ready,stats.drawn)
         stats.pending = stats.late + stats.memoryExcluded
-        let empty = stats.drawn == 0 && visible.count > 0
+        let empty = stats.drawn == 0 && visible.count > stats.capExcluded+stats.adaptiveExcluded
         if empty && !blank { stats.zeros += 1 }
         blank = empty
-        stableUntil = pending == 0 && stats.drawn == visible.count ? until : -.infinity
+        if pending == 0 && !warming { anchor = -.infinity }
+        stableUntil = pending == 0 && stats.pending == 0 && stats.rejected == 0 ? until : -.infinity
+        // Keep just the admitted subset for the interpolation fast path.
+        // Denied items remain in group.current until their actual exit.
+        if stats.drawn != visible.count { visible.removeAll { $0.shown != frame } }
         stablePixels = pixels
         stableSpan = span
         stableRevision = stateRevision
