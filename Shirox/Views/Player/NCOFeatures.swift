@@ -55,12 +55,19 @@ struct NCOPlaybackClock {
         let step = now - host
         let advancing = playing && rate > 0 && rate.isFinite
         let prediction = output + step * speed
+        // Pausing can expose a precise time while the first resumed frame
+        // still reports the preceding 24 Hz timestamp. Do not seek backwards
+        // or reopen admission for the posts that were denied before pause.
+        let roundedResume = advancing && speed == 0 && observed.isFinite &&
+            media < observed && observed-media <= 1.0/24+1e-6 && step >= 0 && step <= 0.4
         let fresh = media != observed
         // Comparing the prediction to an unchanged MPV timestamp used to
         // rewind a moving comment every 0.30/rate seconds on sparse input.
         jumped = !observed.isFinite || step < 0 || step > 0.4 ||
-            (fresh && (media < observed - 0.02 || abs(media - prediction) > 0.30))
-        if jumped || !advancing || speed == 0 {
+            (!roundedResume && fresh && (media < observed - 0.02 || abs(media - prediction) > 0.30))
+        if roundedResume {
+            changed = now
+        } else if jumped || !advancing || speed == 0 {
             output = media
             changed = now
         } else if fresh {

@@ -151,7 +151,7 @@ func testV8Stream() async {
             verifyStream(rendered.count == count)
             total += ms; maximum = max(maximum,ms)
         }
-        print("v8 stream bench",n,"drawn",count,"memoryDeferred",scene.stats.memoryExcluded,"mean/max ms",total/120,maximum,"bytes",scene.stats.cacheBytes,"prepare",prep)
+        print("v9 stream bench",n,"drawn",count,"memoryDeferred",scene.stats.memoryExcluded,"mean/max ms",total/120,maximum,"bytes",scene.stats.cacheBytes,"prepare",prep)
         let before = Set(rendered)
         scene.update(NCOFeed(rows:batch,total:n))
         draw(5.5)
@@ -251,6 +251,13 @@ func testV9Control() {
         }
         verifyStream(clock.sample(media:1,now:11,rate:rate,playing:true)==1 && clock.jumped)
     }
+    var resume = NCOPlaybackClock()
+    let paused = resume.sample(media:19.608,now:0,rate:0,playing:false)
+    let firstFrame = resume.sample(media:19.583333,now:0.01,rate:1.75,playing:true)
+    verifyStream(!resume.jumped && firstFrame == paused)
+    verifyStream(resume.sample(media:19.625,now:0.02,rate:1.75,playing:true) > paused)
+    _ = resume.sample(media:19.625,now:0.03,rate:0,playing:false)
+    verifyStream(resume.sample(media:12,now:0.04,rate:1.75,playing:true) == 12 && resume.jumped)
     print("v9 AV safety gates, 100 session cycles, retry and 4 clock rates passed")
 }
 

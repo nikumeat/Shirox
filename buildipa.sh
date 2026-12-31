@@ -22,14 +22,32 @@ rm -rf "$APPLICATION_NAME.ipa" Payload "$APPLICATION_NAME.app"
 
 echo "--- Resolving Swift Package Dependencies ---"
 
-xcodebuild -resolvePackageDependencies \
-   -project "$WORKING_LOCATION/$APPLICATION_NAME.xcodeproj" \
-   -scheme "$SCHEME_NAME"
+# Keep binary targets in the same SwiftPM workspace for resolution and
+# compilation. Retry transient transport failures only, never integrity errors.
+PACKAGES="$WORKING_LOCATION/build/SourcePackages"
+for attempt in 1 2 3; do
+   if xcodebuild -resolvePackageDependencies \
+      -project "$WORKING_LOCATION/$APPLICATION_NAME.xcodeproj" \
+      -scheme "$SCHEME_NAME" \
+      -clonedSourcePackagesDirPath "$PACKAGES" >resolve.log 2>&1; then
+      tail -25 resolve.log
+      break
+   else
+      status=$?
+      tail -40 resolve.log
+      if [ "$attempt" -eq 3 ] || grep -Eiq 'checksum.*(does not match|mismatch|invalid)' resolve.log || ! grep -Eiq 'timed out|connection (was )?(reset|lost)|temporarily unavailable|HTTP (502|503|504)' resolve.log; then
+         exit "$status"
+      fi
+      echo "Transient package download failure. Retrying with the same SwiftPM directory."
+      sleep $((attempt * 5))
+   fi
+done
 
 echo "--- Building $APPLICATION_NAME for iOS ---"
 
 xcodebuild -project "$WORKING_LOCATION/$APPLICATION_NAME.xcodeproj" \
    -scheme "$SCHEME_NAME" \
+   -clonedSourcePackagesDirPath "$PACKAGES" \
    -configuration Release \
    -derivedDataPath "$WORKING_LOCATION/build/DerivedDataApp" \
    -destination 'generic/platform=iOS' \

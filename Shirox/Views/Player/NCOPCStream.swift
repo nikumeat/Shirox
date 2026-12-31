@@ -435,6 +435,9 @@ final class NCOPCScene {
     func update(_ next: NCOFeed) {
         guard feed.revision != next.revision else { return }
         if feed.total == 0 && next.total > 0 { reconstruct("初回データ") }
+        else if previous.isFinite, let oldCenter = feed.center, let newCenter = next.center,
+                (previous < oldCenter-24 || previous > oldCenter+56),
+                !NCOFeed.needsWindow(previous,newCenter) { reconstruct("シーク先の読込") }
         feed = next
         stats.source = next.total
         stats.window = next.beforeNG?.count ?? next.rows.count
@@ -652,6 +655,15 @@ final class NCOPCScene {
         stats.drawn = 0; stats.late = 0; stats.rejected = 0
         stats.blockedLate = 0
         stats.limit = style.limit; stats.effective = cap
+        // On a cold seek, current and adjacent segments can finish in any
+        // order. Commit the restored subset once all relevant groups exist.
+        // A normal refresh keeps drawing from the published groups.
+        if pending > 0 && anchor?.isFinite == true && !warming {
+            stats.generated = ready
+            stats.pending = 0
+            stableUntil = -.infinity
+            return
+        }
         var slots = max(0,cap-continuing)
         var normal = max(0,style.limit-continuing)
         for item in visible {
